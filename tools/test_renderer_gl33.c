@@ -810,6 +810,67 @@ int main(int argc, char **argv) {
         assert(px_right[0] == 0 && px_right[1] == 0 && px_right[2] == 0);
     }
 
+    // 17. Explicit Dual-Subframe Piecewise Interpolation (prev -> mid -> curr)
+    {
+        float ortho[4][4], view_id[4][4], m_prev[4][4], m_mid[4][4], m_curr[4][4];
+        memset(ortho, 0, sizeof(ortho));
+        ortho[0][0] = 1.0f / 120.0f;
+        ortho[1][1] = 1.0f / 120.0f;
+        ortho[2][2] = -1.0f / 200.0f;
+        ortho[3][3] = 1.0f;
+        make_identity(view_id);
+        // Non-collinear trajectory: prev=(0,-60), mid=(-60, 0), curr=(0, +60)
+        // Linear midpoint of prev..curr would be (0,0), whereas explicit mid is (-60,0)!
+        make_identity(m_prev); m_prev[3][1] = -60.0f;
+        make_identity(m_mid);  m_mid[3][0]  = -60.0f;
+        make_identity(m_curr); m_curr[3][1] =  60.0f;
+
+        // Tick 1: prev
+        rq_reset();
+        rq_set_interp_scope(0x1002, 0x2002);
+        rq_push_camera_pair(view_id, ortho, view_id, ortho);
+        rq_push_lights(&lights);
+        rq_push_static_mesh_pair(blue_coin_switch_seg8_dl_08000E08, m_prev, m_prev, true, 1);
+        rq_commit_frame();
+
+        // Tick 2: explicit mid (-60, 0) + curr (0, +60)
+        rq_set_interp_scope(0x1002, 0x2002);
+        rq_push_camera_pair(view_id, ortho, view_id, ortho);
+        rq_push_lights(&lights);
+        rq_push_static_mesh_pair(blue_coin_switch_seg8_dl_08000E08, m_mid, m_curr, true, 1);
+        rq_commit_frame();
+
+        // At alpha=0.5 -> must hit (-60, 0) => NDC (-0.5, 0) => pixel (64, 128), NOT (128, 128)!
+        r_begin_frame(256, 256);
+        rq_execute_ex(0.5f);
+        r_end_frame();
+        assert(glGetError() == GL_NO_ERROR);
+        uint8_t px_explicit_mid[4] = {0}, px_center[4] = {0};
+        glReadPixels(64, 128, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px_explicit_mid);
+        glReadPixels(128, 128, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px_center);
+        printf("[INFO] Test 17 (alpha=0.5): explicit_mid=(%u,%u,%u) linear_mid=(%u,%u,%u)\n",
+               px_explicit_mid[0], px_explicit_mid[1], px_explicit_mid[2],
+               px_center[0], px_center[1], px_center[2]);
+        assert(px_explicit_mid[0] > 0 || px_explicit_mid[1] > 0 || px_explicit_mid[2] > 0);
+        assert(px_center[0] == 0 && px_center[1] == 0 && px_center[2] == 0);
+
+        // At alpha=0.25 -> halfway between prev(0,-60) and mid(-60,0) => (-30,-30) => NDC (-0.25,-0.25) => px (96,96)
+        r_begin_frame(256, 256);
+        rq_execute_ex(0.25f);
+        r_end_frame();
+        uint8_t px_q1[4] = {0};
+        glReadPixels(96, 96, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px_q1);
+        assert(px_q1[0] > 0 || px_q1[1] > 0 || px_q1[2] > 0);
+
+        // At alpha=0.75 -> halfway between mid(-60,0) and curr(0,+60) => (-30,+30) => NDC (-0.25,+0.25) => px (96,160)
+        r_begin_frame(256, 256);
+        rq_execute_ex(0.75f);
+        r_end_frame();
+        uint8_t px_q3[4] = {0};
+        glReadPixels(96, 160, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px_q3);
+        assert(px_q3[0] > 0 || px_q3[1] > 0 || px_q3[2] > 0);
+    }
+
     mesh_cache_shutdown();
 
     r_shutdown();

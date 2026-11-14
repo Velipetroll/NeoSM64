@@ -357,6 +357,7 @@ typedef enum {
 
 typedef struct {
     RQ2DCmdType type;
+    uint64_t interp_key;
     union {
         struct {
             int x, y, w, h;
@@ -389,42 +390,58 @@ typedef struct {
     RenderVertex dyn_verts[RQ_MAX_DYN_VERTS];
     uint32_t dyn_vert_count;
     float clear_col[4];
+    bool has_explicit_mid;
 } RQFrame;
 
-static RQFrame s_rq_frames[3];
-static int s_rq_build_idx = 0;
-static int s_rq_curr_idx = 0;
-static int s_rq_prev_idx = 0;
+static RQFrame s_rq_frames[5];
+static int s_rq_build_mid_idx = 0;
+static int s_rq_build_curr_idx = 1;
+static int s_rq_curr_idx = 2;
+static int s_rq_mid_idx = 3;
+static int s_rq_prev_idx = 4;
 static bool s_has_curr_frame = false;
 static bool s_has_prev_frame = false;
 static bool s_skip_interp_next = false;
+static uint8_t s_rq_target_mask = RQ_TARGET_BOTH;
+static const float (*s_active_mid_mtx)[4] = NULL;
+static const float (*s_active_curr_mtx)[4] = NULL;
 
 static uint64_t s_interp_obj = 0;
 static uint64_t s_interp_node = 0;
 
 #define RQ_KEY_HASH_LEN  8192
 #define RQ_KEY_HASH_MASK (RQ_KEY_HASH_LEN - 1)
-static uint64_t s_seq_keys[RQ_KEY_HASH_LEN];
-static uint16_t s_seq_counts[RQ_KEY_HASH_LEN];
+static uint64_t s_seq_keys[2][RQ_KEY_HASH_LEN];
+static uint16_t s_seq_counts[2][RQ_KEY_HASH_LEN];
+static uint64_t s_seq_2d_keys[2][RQ_KEY_HASH_LEN];
+static uint16_t s_seq_2d_counts[2][RQ_KEY_HASH_LEN];
 static uint64_t s_prev_keys[RQ_KEY_HASH_LEN];
 static uint16_t s_prev_indices[RQ_KEY_HASH_LEN];
+static uint64_t s_prev_2d_keys[RQ_KEY_HASH_LEN];
+static uint16_t s_prev_2d_indices[RQ_KEY_HASH_LEN];
+static const RQFrame *s_last_hashed_3d = NULL;
+static const RQFrame *s_last_hashed_2d = NULL;
 
 static RenderVertex s_interp_dyn_scratch[RQ_MAX_DYN_VERTS];
 
-static inline RQFrame *rq_build_frame(void) {
-    return &s_rq_frames[s_rq_build_idx];
+static inline RQFrame *rq_build_frame_for(int t) {
+    return &s_rq_frames[(t == 0) ? s_rq_build_mid_idx : s_rq_build_curr_idx];
 }
 
-static float rq_2d_stack[RQ_2D_MTX_STACK][4][4];
-static uint32_t rq_2d_sp = 0;
-static float rq_2d_env[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-static bool rq_2d_env_set = false;
+static inline RQFrame *rq_build_frame(void) {
+    return &s_rq_frames[s_rq_build_curr_idx];
+}
 
-static RQCmd rq_ml_pool[RQ_MAX_CMDS];
-static int32_t rq_ml_next[RQ_MAX_CMDS];
-static int32_t rq_ml_head[8];
-static int32_t rq_ml_tail[8];
-static uint32_t rq_ml_count = 0;
+static float rq_2d_stack[2][RQ_2D_MTX_STACK][4][4];
+static uint32_t rq_2d_sp[2] = { 0, 0 };
+static float rq_2d_env[2][4] = { {1.0f, 1.0f, 1.0f, 1.0f}, {1.0f, 1.0f, 1.0f, 1.0f} };
+static bool rq_2d_env_set[2] = { false, false };
+
+static RQCmd rq_ml_pool[2][RQ_MAX_CMDS];
+static int32_t rq_ml_next[2][RQ_MAX_CMDS];
+static int32_t rq_ml_head[2][8];
+static int32_t rq_ml_tail[2][8];
+static uint32_t rq_ml_count[2] = { 0, 0 };
 static bool rq_ml_active = false;
 static float rq_mesh_env[4] = {1.0f, 1.0f, 1.0f, 1.0f};
 static bool rq_mesh_has_env = false;
@@ -447,28 +464,64 @@ static void rq_mat4_mul(float res[4][4], const float a[4][4], const float b[4][4
 }
 
 static void rq_reset_build_state(void) {
-    RQFrame *b = rq_build_frame();
-    b->cmd_count = 0;
-    b->cmd_2d_count = 0;
-    b->dyn_vert_count = 0;
-    b->clear_col[0] = b->clear_col[1] = b->clear_col[2] = 0.0f;
-    b->clear_col[3] = 1.0f;
-    rq_2d_sp = 0;
-    rq_mat4_ident(rq_2d_stack[0]);
-    rq_2d_env[0] = rq_2d_env[1] = rq_2d_env[2] = rq_2d_env[3] = 1.0f;
-    rq_2d_env_set = false;
+    for (int t = 0; t < 2; t++) {
+        RQFrame *b = rq_build_frame_for(t);
+        b->cmd_count = 0;
+        b->cmd_2d_count = 0;
+        b->dyn_vert_count = 0;
+        b->clear_col[0] = b->clear_col[1] = b->clear_col[2] = 0.0f;
+        b->clear_col[3] = 1.0f;
+        b->has_explicit_mid = false;
+        rq_2d_sp[t] = 0;
+        rq_mat4_ident(rq_2d_stack[t][0]);
+        rq_2d_env[t][0] = rq_2d_env[t][1] = rq_2d_env[t][2] = rq_2d_env[t][3] = 1.0f;
+        rq_2d_env_set[t] = false;
+        rq_ml_count[t] = 0;
+    }
     rq_ml_active = false;
-    rq_ml_count = 0;
     rq_mesh_has_env = false;
     rq_mesh_flags = 0;
     rq_obj_group = 0;
     s_interp_obj = 0;
     s_interp_node = 0;
+    s_rq_target_mask = RQ_TARGET_BOTH;
+    s_active_mid_mtx = NULL;
+    s_active_curr_mtx = NULL;
     memset(s_seq_counts, 0, sizeof(s_seq_counts));
+    memset(s_seq_2d_counts, 0, sizeof(s_seq_2d_counts));
 }
 
 void rq_reset(void) {
+    s_rq_build_mid_idx = 0;
+    s_rq_build_curr_idx = 1;
+    s_rq_curr_idx = 2;
+    s_rq_mid_idx = 3;
+    s_rq_prev_idx = 4;
+    s_has_curr_frame = false;
+    s_has_prev_frame = false;
+    s_skip_interp_next = false;
+    s_last_hashed_3d = NULL;
+    s_last_hashed_2d = NULL;
     rq_reset_build_state();
+}
+
+void rq_set_target_mask(uint8_t mask) {
+    s_rq_target_mask = mask ? mask : RQ_TARGET_BOTH;
+    if ((s_rq_target_mask & RQ_TARGET_MID) && !(s_rq_target_mask & RQ_TARGET_CURR)) {
+        s_rq_frames[s_rq_build_mid_idx].has_explicit_mid = true;
+    }
+}
+
+uint8_t rq_get_target_mask(void) {
+    return s_rq_target_mask;
+}
+
+void rq_set_active_mtx_pair(const float (*mid_mtx)[4], const float (*curr_mtx)[4]) {
+    s_active_mid_mtx = mid_mtx;
+    s_active_curr_mtx = curr_mtx;
+    if (mid_mtx && curr_mtx && memcmp(mid_mtx, curr_mtx, 16 * sizeof(float)) != 0) {
+        s_rq_frames[s_rq_build_mid_idx].has_explicit_mid = true;
+    }
 }
 
 void rq_set_interp_scope(uint64_t obj_id, uint64_t node_id) {
@@ -480,7 +533,7 @@ void rq_skip_interp_this_tick(void) {
     s_skip_interp_next = true;
 }
 
-static uint64_t rq_make_interp_key(RQCmdType type, const void *ptr) {
+static uint64_t rq_make_interp_key_t(int t, RQCmdType type, const void *ptr) {
     uint64_t h = 0xCBF29CE484222325ULL;
     uint64_t vals[4] = { s_interp_obj, s_interp_node, (uint64_t)type, (uint64_t)(uintptr_t)ptr };
     for (int i = 0; i < 4; i++) {
@@ -489,23 +542,45 @@ static uint64_t rq_make_interp_key(RQCmdType type, const void *ptr) {
     }
     if (h == 0) h = 1;
     uint32_t slot = (uint32_t)(h ^ (h >> 17)) & RQ_KEY_HASH_MASK;
-    while (s_seq_counts[slot] != 0 && s_seq_keys[slot] != h) {
+    while (s_seq_counts[t][slot] != 0 && s_seq_keys[t][slot] != h) {
         slot = (slot + 1u) & RQ_KEY_HASH_MASK;
     }
-    if (s_seq_counts[slot] == 0) {
-        s_seq_keys[slot] = h;
+    if (s_seq_counts[t][slot] == 0) {
+        s_seq_keys[t][slot] = h;
     }
-    uint16_t occ = s_seq_counts[slot]++;
+    uint16_t occ = s_seq_counts[t][slot]++;
+    uint64_t final_key = h ^ ((uint64_t)occ * 0x9E3779B97F4A7C15ULL);
+    return final_key ? final_key : 1ULL;
+}
+
+static uint64_t rq_make_interp_key_2d_t(int t, RQ2DCmdType type, const void *ptr) {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    h ^= (uint64_t)type;
+    h *= 0x100000001B3ULL;
+    h ^= (uint64_t)(uintptr_t)ptr;
+    h *= 0x100000001B3ULL;
+    if (h == 0) h = 1;
+    uint32_t slot = (uint32_t)(h ^ (h >> 17)) & RQ_KEY_HASH_MASK;
+    while (s_seq_2d_counts[t][slot] != 0 && s_seq_2d_keys[t][slot] != h) {
+        slot = (slot + 1u) & RQ_KEY_HASH_MASK;
+    }
+    if (s_seq_2d_counts[t][slot] == 0) {
+        s_seq_2d_keys[t][slot] = h;
+    }
+    uint16_t occ = s_seq_2d_counts[t][slot]++;
     uint64_t final_key = h ^ ((uint64_t)occ * 0x9E3779B97F4A7C15ULL);
     return final_key ? final_key : 1ULL;
 }
 
 void rq_set_clear_color(float r, float g, float b, float a) {
-    RQFrame *f = rq_build_frame();
-    f->clear_col[0] = r;
-    f->clear_col[1] = g;
-    f->clear_col[2] = b;
-    f->clear_col[3] = a;
+    for (int t = 0; t < 2; t++) {
+        if (!(s_rq_target_mask & (1u << t))) continue;
+        RQFrame *f = rq_build_frame_for(t);
+        f->clear_col[0] = r;
+        f->clear_col[1] = g;
+        f->clear_col[2] = b;
+        f->clear_col[3] = a;
+    }
 }
 
 void rq_get_clear_color(float out[4]) {
@@ -515,28 +590,41 @@ void rq_get_clear_color(float out[4]) {
 }
 
 void rq_2d_mtx_identity(void) {
-    rq_2d_sp = 0;
-    rq_mat4_ident(rq_2d_stack[0]);
+    for (int t = 0; t < 2; t++) {
+        if (!(s_rq_target_mask & (1u << t))) continue;
+        rq_2d_sp[t] = 0;
+        rq_mat4_ident(rq_2d_stack[t][0]);
+    }
 }
 
 void rq_2d_mtx_push(void) {
-    if (rq_2d_sp + 1 < RQ_2D_MTX_STACK) {
-        memcpy(rq_2d_stack[rq_2d_sp + 1], rq_2d_stack[rq_2d_sp], sizeof(rq_2d_stack[0]));
-        rq_2d_sp++;
+    for (int t = 0; t < 2; t++) {
+        if (!(s_rq_target_mask & (1u << t))) continue;
+        if (rq_2d_sp[t] + 1 < RQ_2D_MTX_STACK) {
+            memcpy(rq_2d_stack[t][rq_2d_sp[t] + 1], rq_2d_stack[t][rq_2d_sp[t]], sizeof(rq_2d_stack[0][0]));
+            rq_2d_sp[t]++;
+        }
     }
 }
 
 void rq_2d_mtx_pop(void) {
-    if (rq_2d_sp > 0) {
-        rq_2d_sp--;
+    for (int t = 0; t < 2; t++) {
+        if (!(s_rq_target_mask & (1u << t))) continue;
+        if (rq_2d_sp[t] > 0) {
+            rq_2d_sp[t]--;
+        }
     }
 }
 
 static void rq_2d_mtx_apply(bool push, const float m[4][4]) {
-    if (push) {
-        rq_2d_mtx_push();
+    for (int t = 0; t < 2; t++) {
+        if (!(s_rq_target_mask & (1u << t))) continue;
+        if (push && rq_2d_sp[t] + 1 < RQ_2D_MTX_STACK) {
+            memcpy(rq_2d_stack[t][rq_2d_sp[t] + 1], rq_2d_stack[t][rq_2d_sp[t]], sizeof(rq_2d_stack[0][0]));
+            rq_2d_sp[t]++;
+        }
+        rq_mat4_mul(rq_2d_stack[t][rq_2d_sp[t]], m, rq_2d_stack[t][rq_2d_sp[t]]);
     }
-    rq_mat4_mul(rq_2d_stack[rq_2d_sp], m, rq_2d_stack[rq_2d_sp]);
 }
 
 void rq_2d_mtx_translate(bool push, float x, float y, float z) {
@@ -571,23 +659,29 @@ void rq_2d_mtx_scale(bool push, float x, float y, float z) {
 }
 
 void rq_2d_mtx_top(float out[4][4]) {
-    memcpy(out, rq_2d_stack[rq_2d_sp], sizeof(rq_2d_stack[0]));
+    int t = (s_rq_target_mask == RQ_TARGET_MID) ? 0 : 1;
+    memcpy(out, rq_2d_stack[t][rq_2d_sp[t]], sizeof(rq_2d_stack[0][0]));
 }
 
 void rq_2d_set_env_color(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-    rq_2d_env[0] = r / 255.0f;
-    rq_2d_env[1] = g / 255.0f;
-    rq_2d_env[2] = b / 255.0f;
-    rq_2d_env[3] = a / 255.0f;
-    rq_2d_env_set = true;
+    float fr = r / 255.0f, fg = g / 255.0f, fb = b / 255.0f, fa = a / 255.0f;
+    for (int t = 0; t < 2; t++) {
+        if (!(s_rq_target_mask & (1u << t))) continue;
+        rq_2d_env[t][0] = fr;
+        rq_2d_env[t][1] = fg;
+        rq_2d_env[t][2] = fb;
+        rq_2d_env[t][3] = fa;
+        rq_2d_env_set[t] = true;
+    }
 }
 
 void rq_2d_get_env_color(float out[4]) {
-    memcpy(out, rq_2d_env, sizeof(rq_2d_env));
+    int t = (s_rq_target_mask == RQ_TARGET_MID) ? 0 : 1;
+    memcpy(out, rq_2d_env[t], sizeof(rq_2d_env[0]));
 }
 
-static uint32_t rq_alloc_dyn_verts(const RenderVertex *verts, size_t vert_count) {
-    RQFrame *b = rq_build_frame();
+static uint32_t rq_alloc_dyn_verts_t(int t, const RenderVertex *verts, size_t vert_count) {
+    RQFrame *b = rq_build_frame_for(t);
     if (!verts || vert_count == 0 || b->dyn_vert_count + vert_count > RQ_MAX_DYN_VERTS) {
         return UINT32_MAX;
     }
@@ -623,67 +717,24 @@ static void rq_fill_dyn_data(RQDynTrisData *d, uint32_t off, size_t vert_count,
     d->linear_filter = linear_filter;
 }
 
-void rq_push_camera(const float view[4][4], const float proj[4][4]) {
-    RQFrame *b = rq_build_frame();
-    if (b->cmd_count >= RQ_MAX_CMDS) return;
-    rq_obj_group++;
-    RQCmd *c = &b->cmds[b->cmd_count++];
-    c->type = RQ_CMD_SET_CAMERA;
-    c->obj_group = rq_obj_group;
-    c->interp_key = rq_make_interp_key(RQ_CMD_SET_CAMERA, NULL);
-    memcpy(c->data.cam.view, view, sizeof(c->data.cam.view));
-    memcpy(c->data.cam.proj, proj, sizeof(c->data.cam.proj));
-}
-
-void rq_push_lights(const RenderLights *lights) {
-    RQFrame *b = rq_build_frame();
-    if (!lights || b->cmd_count >= RQ_MAX_CMDS) return;
-    RQCmd *c = &b->cmds[b->cmd_count++];
-    c->type = RQ_CMD_SET_LIGHTS;
-    c->obj_group = rq_obj_group;
-    c->interp_key = 0;
-    c->data.lights = *lights;
-}
-
-static RQCmd *rq_alloc_3d_cmd(uint8_t layer);
-
-void rq_push_camera_layered(const float view[4][4], const float proj[4][4], uint8_t layer) {
-    rq_obj_group++;
-    RQCmd *c = rq_alloc_3d_cmd(layer);
-    if (!c) return;
-    c->type = RQ_CMD_SET_CAMERA;
-    c->interp_key = rq_make_interp_key(RQ_CMD_SET_CAMERA, NULL);
-    memcpy(c->data.cam.view, view, sizeof(c->data.cam.view));
-    memcpy(c->data.cam.proj, proj, sizeof(c->data.cam.proj));
-}
-
-void rq_push_lights_layered(const RenderLights *lights, uint8_t layer) {
-    if (!lights) return;
-    RQCmd *c = rq_alloc_3d_cmd(layer);
-    if (!c) return;
-    c->type = RQ_CMD_SET_LIGHTS;
-    c->interp_key = 0;
-    c->data.lights = *lights;
-}
-
-static RQCmd *rq_alloc_3d_cmd(uint8_t layer) {
+static RQCmd *rq_alloc_3d_cmd_t(int t, uint8_t layer) {
     if (rq_ml_active) {
-        if (rq_ml_count >= RQ_MAX_CMDS) return NULL;
+        if (rq_ml_count[t] >= RQ_MAX_CMDS) return NULL;
         uint8_t l = (layer < 8) ? layer : 7;
-        int32_t idx = (int32_t)(rq_ml_count++);
-        rq_ml_next[idx] = -1;
-        if (rq_ml_head[l] < 0) {
-            rq_ml_head[l] = idx;
-            rq_ml_tail[l] = idx;
+        int32_t idx = (int32_t)(rq_ml_count[t]++);
+        rq_ml_next[t][idx] = -1;
+        if (rq_ml_head[t][l] < 0) {
+            rq_ml_head[t][l] = idx;
+            rq_ml_tail[t][l] = idx;
         } else {
-            rq_ml_next[rq_ml_tail[l]] = idx;
-            rq_ml_tail[l] = idx;
+            rq_ml_next[t][rq_ml_tail[t][l]] = idx;
+            rq_ml_tail[t][l] = idx;
         }
-        rq_ml_pool[idx].obj_group = rq_obj_group;
-        rq_ml_pool[idx].interp_key = 0;
-        return &rq_ml_pool[idx];
+        rq_ml_pool[t][idx].obj_group = rq_obj_group;
+        rq_ml_pool[t][idx].interp_key = 0;
+        return &rq_ml_pool[t][idx];
     }
-    RQFrame *b = rq_build_frame();
+    RQFrame *b = rq_build_frame_for(t);
     if (b->cmd_count >= RQ_MAX_CMDS) return NULL;
     RQCmd *c = &b->cmds[b->cmd_count++];
     c->obj_group = rq_obj_group;
@@ -691,29 +742,101 @@ static RQCmd *rq_alloc_3d_cmd(uint8_t layer) {
     return c;
 }
 
+void rq_push_camera(const float view[4][4], const float proj[4][4]) {
+    rq_obj_group++;
+    for (int t = 0; t < 2; t++) {
+        if (!(s_rq_target_mask & (1u << t))) continue;
+        RQFrame *b = rq_build_frame_for(t);
+        if (b->cmd_count >= RQ_MAX_CMDS) continue;
+        RQCmd *c = &b->cmds[b->cmd_count++];
+        c->type = RQ_CMD_SET_CAMERA;
+        c->obj_group = rq_obj_group;
+        c->interp_key = rq_make_interp_key_t(t, RQ_CMD_SET_CAMERA, NULL);
+        memcpy(c->data.cam.view, view, sizeof(c->data.cam.view));
+        memcpy(c->data.cam.proj, proj, sizeof(c->data.cam.proj));
+    }
+}
+
+void rq_push_camera_pair(const float mid_view[4][4], const float mid_proj[4][4],
+                         const float curr_view[4][4], const float curr_proj[4][4]) {
+    uint8_t prev_mask = s_rq_target_mask;
+    if (memcmp(mid_view, curr_view, 16 * sizeof(float)) != 0 ||
+        memcmp(mid_proj, curr_proj, 16 * sizeof(float)) != 0) {
+        s_rq_frames[s_rq_build_mid_idx].has_explicit_mid = true;
+    }
+    s_rq_target_mask = RQ_TARGET_MID;
+    rq_push_camera(mid_view, mid_proj);
+    s_rq_target_mask = RQ_TARGET_CURR;
+    rq_push_camera(curr_view, curr_proj);
+    s_rq_target_mask = prev_mask;
+}
+
+void rq_push_lights(const RenderLights *lights) {
+    if (!lights) return;
+    for (int t = 0; t < 2; t++) {
+        if (!(s_rq_target_mask & (1u << t))) continue;
+        RQFrame *b = rq_build_frame_for(t);
+        if (b->cmd_count >= RQ_MAX_CMDS) continue;
+        RQCmd *c = &b->cmds[b->cmd_count++];
+        c->type = RQ_CMD_SET_LIGHTS;
+        c->obj_group = rq_obj_group;
+        c->interp_key = 0;
+        c->data.lights = *lights;
+    }
+}
+
+void rq_push_camera_layered(const float view[4][4], const float proj[4][4], uint8_t layer) {
+    rq_obj_group++;
+    for (int t = 0; t < 2; t++) {
+        if (!(s_rq_target_mask & (1u << t))) continue;
+        RQCmd *c = rq_alloc_3d_cmd_t(t, layer);
+        if (!c) continue;
+        c->type = RQ_CMD_SET_CAMERA;
+        c->interp_key = rq_make_interp_key_t(t, RQ_CMD_SET_CAMERA, NULL);
+        memcpy(c->data.cam.view, view, sizeof(c->data.cam.view));
+        memcpy(c->data.cam.proj, proj, sizeof(c->data.cam.proj));
+    }
+}
+
+void rq_push_lights_layered(const RenderLights *lights, uint8_t layer) {
+    if (!lights) return;
+    for (int t = 0; t < 2; t++) {
+        if (!(s_rq_target_mask & (1u << t))) continue;
+        RQCmd *c = rq_alloc_3d_cmd_t(t, layer);
+        if (!c) continue;
+        c->type = RQ_CMD_SET_LIGHTS;
+        c->interp_key = 0;
+        c->data.lights = *lights;
+    }
+}
+
 void rq_ml_begin(void) {
     rq_ml_active = true;
-    rq_ml_count = 0;
-    for (int i = 0; i < 8; i++) {
-        rq_ml_head[i] = -1;
-        rq_ml_tail[i] = -1;
+    for (int t = 0; t < 2; t++) {
+        rq_ml_count[t] = 0;
+        for (int i = 0; i < 8; i++) {
+            rq_ml_head[t][i] = -1;
+            rq_ml_tail[t][i] = -1;
+        }
     }
 }
 
 void rq_ml_end(void) {
     if (!rq_ml_active) return;
     rq_ml_active = false;
-    RQFrame *b = rq_build_frame();
-    for (int l = 0; l < 8; l++) {
-        int32_t idx = rq_ml_head[l];
-        while (idx >= 0) {
-            if (b->cmd_count < RQ_MAX_CMDS) {
-                b->cmds[b->cmd_count++] = rq_ml_pool[idx];
+    for (int t = 0; t < 2; t++) {
+        RQFrame *b = rq_build_frame_for(t);
+        for (int l = 0; l < 8; l++) {
+            int32_t idx = rq_ml_head[t][l];
+            while (idx >= 0) {
+                if (b->cmd_count < RQ_MAX_CMDS) {
+                    b->cmds[b->cmd_count++] = rq_ml_pool[t][idx];
+                }
+                idx = rq_ml_next[t][idx];
             }
-            idx = rq_ml_next[idx];
         }
+        rq_ml_count[t] = 0;
     }
-    rq_ml_count = 0;
 }
 
 void rq_set_mesh_env(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
@@ -747,28 +870,51 @@ void rq_clear_mesh_state(void) {
 void rq_push_static_mesh_env(const void *dl_ptr, const float model[4][4], bool z_buffer,
                              uint8_t layer, const float env_color[4]) {
     if (!dl_ptr) return;
-    RQCmd *c = rq_alloc_3d_cmd(layer);
-    if (!c) return;
-    c->type = RQ_CMD_DRAW_STATIC_MESH;
-    c->interp_key = rq_make_interp_key(RQ_CMD_DRAW_STATIC_MESH, dl_ptr);
-    c->data.mesh.dl_ptr = dl_ptr;
-    memcpy(c->data.mesh.model, model, sizeof(c->data.mesh.model));
-    c->data.mesh.z_buffer = z_buffer;
-    c->data.mesh.layer = layer;
-    c->data.mesh.flags = rq_mesh_flags;
-    if (env_color) {
-        memcpy(c->data.mesh.env_color, env_color, sizeof(c->data.mesh.env_color));
-        c->data.mesh.has_env = true;
-    } else if (rq_mesh_has_env) {
-        memcpy(c->data.mesh.env_color, rq_mesh_env, sizeof(c->data.mesh.env_color));
-        c->data.mesh.has_env = true;
-    } else {
-        c->data.mesh.has_env = false;
+    for (int t = 0; t < 2; t++) {
+        if (!(s_rq_target_mask & (1u << t))) continue;
+        RQCmd *c = rq_alloc_3d_cmd_t(t, layer);
+        if (!c) continue;
+        const float (*eff_model)[4] = model;
+        if (t == 0 && (s_rq_target_mask == RQ_TARGET_BOTH) && s_active_mid_mtx && s_active_curr_mtx &&
+            model && (model == s_active_curr_mtx || memcmp(model, s_active_curr_mtx, 16 * sizeof(float)) == 0)) {
+            eff_model = s_active_mid_mtx;
+        }
+        c->type = RQ_CMD_DRAW_STATIC_MESH;
+        c->interp_key = rq_make_interp_key_t(t, RQ_CMD_DRAW_STATIC_MESH, dl_ptr);
+        c->data.mesh.dl_ptr = dl_ptr;
+        memcpy(c->data.mesh.model, eff_model, sizeof(c->data.mesh.model));
+        c->data.mesh.z_buffer = z_buffer;
+        c->data.mesh.layer = layer;
+        c->data.mesh.flags = rq_mesh_flags;
+        if (env_color) {
+            memcpy(c->data.mesh.env_color, env_color, sizeof(c->data.mesh.env_color));
+            c->data.mesh.has_env = true;
+        } else if (rq_mesh_has_env) {
+            memcpy(c->data.mesh.env_color, rq_mesh_env, sizeof(c->data.mesh.env_color));
+            c->data.mesh.has_env = true;
+        } else {
+            c->data.mesh.has_env = false;
+        }
     }
 }
 
 void rq_push_static_mesh(const void *dl_ptr, const float model[4][4], bool z_buffer, uint8_t layer) {
     rq_push_static_mesh_env(dl_ptr, model, z_buffer, layer, NULL);
+}
+
+void rq_push_static_mesh_pair(const void *dl_ptr,
+                              const float mid_model[4][4], const float curr_model[4][4],
+                              bool z_buffer, uint8_t layer) {
+    if (!dl_ptr) return;
+    if (mid_model != curr_model && memcmp(mid_model, curr_model, 16 * sizeof(float)) != 0) {
+        s_rq_frames[s_rq_build_mid_idx].has_explicit_mid = true;
+    }
+    uint8_t prev_mask = s_rq_target_mask;
+    s_rq_target_mask = RQ_TARGET_MID;
+    rq_push_static_mesh_env(dl_ptr, mid_model, z_buffer, layer, NULL);
+    s_rq_target_mask = RQ_TARGET_CURR;
+    rq_push_static_mesh_env(dl_ptr, curr_model, z_buffer, layer, NULL);
+    s_rq_target_mask = prev_mask;
 }
 
 void rq_push_dynamic_tris_layered(const RenderVertex *verts, size_t vert_count,
@@ -777,14 +923,22 @@ void rq_push_dynamic_tris_layered(const RenderVertex *verts, size_t vert_count,
                                   uint32_t tex_w, uint32_t tex_h,
                                   uint8_t cms, uint8_t cmt, bool linear_filter, uint8_t layer) {
     if (!mat) return;
-    uint32_t off = rq_alloc_dyn_verts(verts, vert_count);
-    if (off == UINT32_MAX) return;
-    RQCmd *c = rq_alloc_3d_cmd(layer);
-    if (!c) return;
-    c->type = RQ_CMD_DRAW_DYNAMIC_TRIS;
-    c->interp_key = rq_make_interp_key(RQ_CMD_DRAW_DYNAMIC_TRIS, tex_data);
-    rq_fill_dyn_data(&c->data.dyn, off, vert_count, mat, model,
-                     tex_data, fmt, siz, tex_w, tex_h, cms, cmt, linear_filter);
+    for (int t = 0; t < 2; t++) {
+        if (!(s_rq_target_mask & (1u << t))) continue;
+        uint32_t off = rq_alloc_dyn_verts_t(t, verts, vert_count);
+        if (off == UINT32_MAX) continue;
+        RQCmd *c = rq_alloc_3d_cmd_t(t, layer);
+        if (!c) continue;
+        const float (*eff_model)[4] = model;
+        if (t == 0 && (s_rq_target_mask == RQ_TARGET_BOTH) && s_active_mid_mtx && s_active_curr_mtx &&
+            model && (model == s_active_curr_mtx || memcmp(model, s_active_curr_mtx, 16 * sizeof(float)) == 0)) {
+            eff_model = s_active_mid_mtx;
+        }
+        c->type = RQ_CMD_DRAW_DYNAMIC_TRIS;
+        c->interp_key = rq_make_interp_key_t(t, RQ_CMD_DRAW_DYNAMIC_TRIS, tex_data);
+        rq_fill_dyn_data(&c->data.dyn, off, vert_count, mat, eff_model,
+                         tex_data, fmt, siz, tex_w, tex_h, cms, cmt, linear_filter);
+    }
 }
 
 void rq_push_dynamic_tris(const RenderVertex *verts, size_t vert_count,
@@ -798,14 +952,18 @@ void rq_push_dynamic_tris(const RenderVertex *verts, size_t vert_count,
 }
 
 void rq_push_scissor(int x, int y, int w, int h) {
-    RQFrame *b = rq_build_frame();
-    if (b->cmd_2d_count >= RQ_MAX_2D_CMDS) return;
-    RQ2DCmd *c = &b->cmds_2d[b->cmd_2d_count++];
-    c->type = RQ_2D_SCISSOR;
-    c->data.scissor.x = x;
-    c->data.scissor.y = y;
-    c->data.scissor.w = w;
-    c->data.scissor.h = h;
+    for (int t = 0; t < 2; t++) {
+        if (!(s_rq_target_mask & (1u << t))) continue;
+        RQFrame *b = rq_build_frame_for(t);
+        if (b->cmd_2d_count >= RQ_MAX_2D_CMDS) continue;
+        RQ2DCmd *c = &b->cmds_2d[b->cmd_2d_count++];
+        c->type = RQ_2D_SCISSOR;
+        c->interp_key = rq_make_interp_key_2d_t(t, RQ_2D_SCISSOR, NULL);
+        c->data.scissor.x = x;
+        c->data.scissor.y = y;
+        c->data.scissor.w = w;
+        c->data.scissor.h = h;
+    }
 }
 
 void rq_push_quad_2d_ex(float x, float y, float w, float h,
@@ -814,21 +972,25 @@ void rq_push_quad_2d_ex(float x, float y, float w, float h,
                         uint32_t tex_w, uint32_t tex_h,
                         uint8_t cms, uint8_t cmt, bool linear_filter,
                         const float color[4]) {
-    RQFrame *b = rq_build_frame();
-    if (b->cmd_2d_count >= RQ_MAX_2D_CMDS) return;
-    RQ2DCmd *c = &b->cmds_2d[b->cmd_2d_count++];
-    c->type = RQ_2D_QUAD;
-    c->data.quad.x = x; c->data.quad.y = y; c->data.quad.w = w; c->data.quad.h = h;
-    c->data.quad.u0 = u0; c->data.quad.v0 = v0; c->data.quad.u1 = u1; c->data.quad.v1 = v1;
-    c->data.quad.tex_data = tex_data;
-    c->data.quad.fmt = fmt;
-    c->data.quad.siz = siz;
-    c->data.quad.tex_w = tex_w;
-    c->data.quad.tex_h = tex_h;
-    c->data.quad.cms = cms;
-    c->data.quad.cmt = cmt;
-    c->data.quad.linear_filter = linear_filter;
-    memcpy(c->data.quad.color, color, sizeof(c->data.quad.color));
+    for (int t = 0; t < 2; t++) {
+        if (!(s_rq_target_mask & (1u << t))) continue;
+        RQFrame *b = rq_build_frame_for(t);
+        if (b->cmd_2d_count >= RQ_MAX_2D_CMDS) continue;
+        RQ2DCmd *c = &b->cmds_2d[b->cmd_2d_count++];
+        c->type = RQ_2D_QUAD;
+        c->interp_key = rq_make_interp_key_2d_t(t, RQ_2D_QUAD, tex_data);
+        c->data.quad.x = x; c->data.quad.y = y; c->data.quad.w = w; c->data.quad.h = h;
+        c->data.quad.u0 = u0; c->data.quad.v0 = v0; c->data.quad.u1 = u1; c->data.quad.v1 = v1;
+        c->data.quad.tex_data = tex_data;
+        c->data.quad.fmt = fmt;
+        c->data.quad.siz = siz;
+        c->data.quad.tex_w = tex_w;
+        c->data.quad.tex_h = tex_h;
+        c->data.quad.cms = cms;
+        c->data.quad.cmt = cmt;
+        c->data.quad.linear_filter = linear_filter;
+        memcpy(c->data.quad.color, color, sizeof(c->data.quad.color));
+    }
 }
 
 void rq_push_quad_2d(float x, float y, float w, float h,
@@ -841,18 +1003,23 @@ void rq_push_quad_2d(float x, float y, float w, float h,
 }
 
 void rq_push_mesh_2d(const void *dl_ptr, const float model[4][4]) {
-    RQFrame *b = rq_build_frame();
-    if (!dl_ptr || b->cmd_2d_count >= RQ_MAX_2D_CMDS) return;
-    RQ2DCmd *c = &b->cmds_2d[b->cmd_2d_count++];
-    c->type = RQ_2D_MESH;
-    c->data.mesh.dl_ptr = dl_ptr;
-    if (model) {
-        memcpy(c->data.mesh.model, model, sizeof(c->data.mesh.model));
-    } else {
-        memcpy(c->data.mesh.model, rq_2d_stack[rq_2d_sp], sizeof(c->data.mesh.model));
+    if (!dl_ptr) return;
+    for (int t = 0; t < 2; t++) {
+        if (!(s_rq_target_mask & (1u << t))) continue;
+        RQFrame *b = rq_build_frame_for(t);
+        if (b->cmd_2d_count >= RQ_MAX_2D_CMDS) continue;
+        RQ2DCmd *c = &b->cmds_2d[b->cmd_2d_count++];
+        c->type = RQ_2D_MESH;
+        c->interp_key = rq_make_interp_key_2d_t(t, RQ_2D_MESH, dl_ptr);
+        c->data.mesh.dl_ptr = dl_ptr;
+        if (model) {
+            memcpy(c->data.mesh.model, model, sizeof(c->data.mesh.model));
+        } else {
+            memcpy(c->data.mesh.model, rq_2d_stack[t][rq_2d_sp[t]], sizeof(c->data.mesh.model));
+        }
+        memcpy(c->data.mesh.env_color, rq_2d_env[t], sizeof(c->data.mesh.env_color));
+        c->data.mesh.has_env = rq_2d_env_set[t];
     }
-    memcpy(c->data.mesh.env_color, rq_2d_env, sizeof(c->data.mesh.env_color));
-    c->data.mesh.has_env = rq_2d_env_set;
 }
 
 void rq_push_dynamic_tris_2d(const RenderVertex *verts, size_t vert_count,
@@ -860,14 +1027,19 @@ void rq_push_dynamic_tris_2d(const RenderVertex *verts, size_t vert_count,
                              const void *tex_data, uint8_t fmt, uint8_t siz,
                              uint32_t tex_w, uint32_t tex_h,
                              uint8_t cms, uint8_t cmt, bool linear_filter) {
-    RQFrame *b = rq_build_frame();
-    if (!mat || b->cmd_2d_count >= RQ_MAX_2D_CMDS) return;
-    uint32_t off = rq_alloc_dyn_verts(verts, vert_count);
-    if (off == UINT32_MAX) return;
-    RQ2DCmd *c = &b->cmds_2d[b->cmd_2d_count++];
-    c->type = RQ_2D_DYNAMIC_TRIS;
-    rq_fill_dyn_data(&c->data.dyn, off, vert_count, mat, model,
-                     tex_data, fmt, siz, tex_w, tex_h, cms, cmt, linear_filter);
+    if (!mat) return;
+    for (int t = 0; t < 2; t++) {
+        if (!(s_rq_target_mask & (1u << t))) continue;
+        RQFrame *b = rq_build_frame_for(t);
+        if (b->cmd_2d_count >= RQ_MAX_2D_CMDS) continue;
+        uint32_t off = rq_alloc_dyn_verts_t(t, verts, vert_count);
+        if (off == UINT32_MAX) continue;
+        RQ2DCmd *c = &b->cmds_2d[b->cmd_2d_count++];
+        c->type = RQ_2D_DYNAMIC_TRIS;
+        c->interp_key = rq_make_interp_key_2d_t(t, RQ_2D_DYNAMIC_TRIS, tex_data);
+        rq_fill_dyn_data(&c->data.dyn, off, vert_count, mat, model,
+                         tex_data, fmt, siz, tex_w, tex_h, cms, cmt, linear_filter);
+    }
 }
 
 static void rq_exec_dyn(const RQDynTrisData *d, const RenderVertex *verts, const float model[4][4], bool is_2d) {
@@ -891,7 +1063,7 @@ static bool interp_mat4(float out[4][4], const float a[4][4], const float b[4][4
         if (la < 1e-6f || lb < 1e-6f) return false;
         float ax = a[r][0] / la, ay = a[r][1] / la, az = a[r][2] / la;
         float bx = b[r][0] / lb, by = b[r][1] / lb, bz = b[r][2] / lb;
-        if (ax * bx + ay * by + az * bz < 0.0f) return false;
+        if (ax * bx + ay * by + az * bz < -0.2f) return false;
         float ix = ax + (bx - ax) * alpha;
         float iy = ay + (by - ay) * alpha;
         float iz = az + (bz - az) * alpha;
@@ -910,12 +1082,63 @@ static bool interp_mat4(float out[4][4], const float a[4][4], const float b[4][4
     return true;
 }
 
+static void rq_ensure_3d_hash(const RQFrame *prev) {
+    if (!prev || prev == s_last_hashed_3d) return;
+    memset(s_prev_indices, 0xFF, sizeof(s_prev_indices));
+    for (uint32_t i = 0; i < prev->cmd_count; i++) {
+        uint64_t k = prev->cmds[i].interp_key;
+        if (k == 0) continue;
+        uint32_t slot = (uint32_t)(k ^ (k >> 17)) & RQ_KEY_HASH_MASK;
+        while (s_prev_indices[slot] != 0xFFFFu && s_prev_keys[slot] != k) {
+            slot = (slot + 1u) & RQ_KEY_HASH_MASK;
+        }
+        if (s_prev_indices[slot] == 0xFFFFu) {
+            s_prev_keys[slot] = k;
+            s_prev_indices[slot] = (uint16_t)i;
+        }
+    }
+    s_last_hashed_3d = prev;
+}
+
+static void rq_ensure_2d_hash(const RQFrame *prev) {
+    if (!prev || prev == s_last_hashed_2d) return;
+    memset(s_prev_2d_indices, 0xFF, sizeof(s_prev_2d_indices));
+    for (uint32_t i = 0; i < prev->cmd_2d_count; i++) {
+        uint64_t k = prev->cmds_2d[i].interp_key;
+        if (k == 0) continue;
+        uint32_t slot = (uint32_t)(k ^ (k >> 17)) & RQ_KEY_HASH_MASK;
+        while (s_prev_2d_indices[slot] != 0xFFFFu && s_prev_2d_keys[slot] != k) {
+            slot = (slot + 1u) & RQ_KEY_HASH_MASK;
+        }
+        if (s_prev_2d_indices[slot] == 0xFFFFu) {
+            s_prev_2d_keys[slot] = k;
+            s_prev_2d_indices[slot] = (uint16_t)i;
+        }
+    }
+    s_last_hashed_2d = prev;
+}
+
 static const RQCmd *find_prev_cmd(const RQFrame *prev, uint64_t key, RQCmdType type) {
     if (!prev || key == 0) return NULL;
+    rq_ensure_3d_hash(prev);
     uint32_t slot = (uint32_t)(key ^ (key >> 17)) & RQ_KEY_HASH_MASK;
     while (s_prev_indices[slot] != 0xFFFFu) {
         if (s_prev_keys[slot] == key) {
             const RQCmd *p = &prev->cmds[s_prev_indices[slot]];
+            return (p->type == type) ? p : NULL;
+        }
+        slot = (slot + 1u) & RQ_KEY_HASH_MASK;
+    }
+    return NULL;
+}
+
+static const RQ2DCmd *find_prev_2d_cmd(const RQFrame *prev, uint64_t key, RQ2DCmdType type) {
+    if (!prev || key == 0) return NULL;
+    rq_ensure_2d_hash(prev);
+    uint32_t slot = (uint32_t)(key ^ (key >> 17)) & RQ_KEY_HASH_MASK;
+    while (s_prev_2d_indices[slot] != 0xFFFFu) {
+        if (s_prev_2d_keys[slot] == key) {
+            const RQ2DCmd *p = &prev->cmds_2d[s_prev_2d_indices[slot]];
             return (p->type == type) ? p : NULL;
         }
         slot = (slot + 1u) & RQ_KEY_HASH_MASK;
@@ -932,33 +1155,23 @@ void rq_commit_frame(void) {
     }
     s_skip_interp_next = false;
 
-    s_rq_curr_idx = s_rq_build_idx;
+    s_rq_mid_idx = s_rq_build_mid_idx;
+    s_rq_curr_idx = s_rq_build_curr_idx;
     s_has_curr_frame = true;
 
-    for (int i = 0; i < 3; i++) {
-        if (i != s_rq_curr_idx && (!s_has_prev_frame || i != s_rq_prev_idx)) {
-            s_rq_build_idx = i;
-            break;
+    int next_m = -1, next_c = -1;
+    for (int i = 0; i < 5; i++) {
+        if (i == s_rq_curr_idx || i == s_rq_mid_idx || (s_has_prev_frame && i == s_rq_prev_idx)) {
+            continue;
         }
+        if (next_m < 0) next_m = i;
+        else { next_c = i; break; }
     }
+    s_rq_build_mid_idx = next_m;
+    s_rq_build_curr_idx = next_c;
     rq_reset_build_state();
-
-    if (s_has_prev_frame) {
-        memset(s_prev_indices, 0xFF, sizeof(s_prev_indices));
-        const RQFrame *prev = &s_rq_frames[s_rq_prev_idx];
-        for (uint32_t i = 0; i < prev->cmd_count; i++) {
-            uint64_t k = prev->cmds[i].interp_key;
-            if (k == 0) continue;
-            uint32_t slot = (uint32_t)(k ^ (k >> 17)) & RQ_KEY_HASH_MASK;
-            while (s_prev_indices[slot] != 0xFFFFu && s_prev_keys[slot] != k) {
-                slot = (slot + 1u) & RQ_KEY_HASH_MASK;
-            }
-            if (s_prev_indices[slot] == 0xFFFFu) {
-                s_prev_keys[slot] = k;
-                s_prev_indices[slot] = (uint16_t)i;
-            }
-        }
-    }
+    s_last_hashed_3d = NULL;
+    s_last_hashed_2d = NULL;
 }
 
 static void frustum_extract(const float view[4][4], const float proj[4][4]) {
@@ -1063,7 +1276,10 @@ static void rq_execute_frame(const RQFrame *curr, const RQFrame *prev, float alp
                         }
                         const RenderVertex *pv = &prev->dyn_verts[p->data.dyn.vert_offset];
                         bool jump = false;
-                        for (uint32_t v = 0; v < d->vert_count; v++) {
+                        if (d->vert_count > (sizeof(s_interp_dyn_scratch) / sizeof(s_interp_dyn_scratch[0]))) {
+                            jump = true;
+                        }
+                        for (uint32_t v = 0; !jump && v < d->vert_count; v++) {
                             float dx = verts[v].pos[0] - pv[v].pos[0];
                             float dy = verts[v].pos[1] - pv[v].pos[1];
                             float dz = verts[v].pos[2] - pv[v].pos[2];
@@ -1075,6 +1291,13 @@ static void rq_execute_frame(const RQFrame *curr, const RQFrame *prev, float alp
                             s_interp_dyn_scratch[v].pos[0] = pv[v].pos[0] + dx * alpha;
                             s_interp_dyn_scratch[v].pos[1] = pv[v].pos[1] + dy * alpha;
                             s_interp_dyn_scratch[v].pos[2] = pv[v].pos[2] + dz * alpha;
+                            for (int k = 0; k < 4; k++) {
+                                s_interp_dyn_scratch[v].color_or_normal[k] =
+                                    pv[v].color_or_normal[k] + (verts[v].color_or_normal[k] - pv[v].color_or_normal[k]) * alpha;
+                            }
+                            for (int k = 0; k < 2; k++) {
+                                s_interp_dyn_scratch[v].uv[k] = pv[v].uv[k] + (verts[v].uv[k] - pv[v].uv[k]) * alpha;
+                            }
                         }
                         if (!jump) verts = s_interp_dyn_scratch;
                     }
@@ -1087,8 +1310,9 @@ static void rq_execute_frame(const RQFrame *curr, const RQFrame *prev, float alp
     s_has_frustum = false;
 }
 
-static void rq_execute_2d_frame(const RQFrame *f) {
+static void rq_execute_2d_frame(const RQFrame *f, const RQFrame *prev, float alpha) {
     if (!f || f->cmd_2d_count == 0) return;
+    bool do_interp = (prev != NULL && alpha < 0.9999f);
 
     float ortho_view[4][4] = {
         {1.0f, 0.0f, 0.0f, 0.0f},
@@ -1111,52 +1335,190 @@ static void rq_execute_2d_frame(const RQFrame *f) {
     for (uint32_t i = 0; i < f->cmd_2d_count; i++) {
         const RQ2DCmd *c = &f->cmds_2d[i];
         switch (c->type) {
-            case RQ_2D_SCISSOR:
-                r_set_scissor_2d(c->data.scissor.x, c->data.scissor.y,
-                                 c->data.scissor.w, c->data.scissor.h);
+            case RQ_2D_SCISSOR: {
+                int sx = c->data.scissor.x;
+                int sy = c->data.scissor.y;
+                int sw = c->data.scissor.w;
+                int sh = c->data.scissor.h;
+                if (do_interp) {
+                    const RQ2DCmd *p = find_prev_2d_cmd(prev, c->interp_key, RQ_2D_SCISSOR);
+                    if (p) {
+                        sx = (int)(p->data.scissor.x + (sx - p->data.scissor.x) * alpha + 0.5f);
+                        sy = (int)(p->data.scissor.y + (sy - p->data.scissor.y) * alpha + 0.5f);
+                        sw = (int)(p->data.scissor.w + (sw - p->data.scissor.w) * alpha + 0.5f);
+                        sh = (int)(p->data.scissor.h + (sh - p->data.scissor.h) * alpha + 0.5f);
+                    }
+                }
+                r_set_scissor_2d(sx, sy, sw, sh);
                 break;
+            }
             case RQ_2D_QUAD: {
+                float x = c->data.quad.x, y = c->data.quad.y;
+                float w = c->data.quad.w, h = c->data.quad.h;
+                float u0 = c->data.quad.u0, v0 = c->data.quad.v0;
+                float u1 = c->data.quad.u1, v1 = c->data.quad.v1;
+                float col[4];
+                memcpy(col, c->data.quad.color, sizeof(col));
+                if (do_interp) {
+                    const RQ2DCmd *p = find_prev_2d_cmd(prev, c->interp_key, RQ_2D_QUAD);
+                    if (p && p->data.quad.tex_data == c->data.quad.tex_data) {
+                        x  = p->data.quad.x  + (x  - p->data.quad.x)  * alpha;
+                        y  = p->data.quad.y  + (y  - p->data.quad.y)  * alpha;
+                        w  = p->data.quad.w  + (w  - p->data.quad.w)  * alpha;
+                        h  = p->data.quad.h  + (h  - p->data.quad.h)  * alpha;
+                        u0 = p->data.quad.u0 + (u0 - p->data.quad.u0) * alpha;
+                        v0 = p->data.quad.v0 + (v0 - p->data.quad.v0) * alpha;
+                        u1 = p->data.quad.u1 + (u1 - p->data.quad.u1) * alpha;
+                        v1 = p->data.quad.v1 + (v1 - p->data.quad.v1) * alpha;
+                        for (int k = 0; k < 4; k++) {
+                            col[k] = p->data.quad.color[k] + (col[k] - p->data.quad.color[k]) * alpha;
+                        }
+                    }
+                }
                 GPUTexture *tex = NULL;
                 if (c->data.quad.tex_data) {
                     tex = mesh_cache_get_texture_n64(c->data.quad.tex_data, c->data.quad.fmt, c->data.quad.siz,
                                                      c->data.quad.tex_w, c->data.quad.tex_h, NULL,
                                                      c->data.quad.cms, c->data.quad.cmt, c->data.quad.linear_filter);
                 }
-                r_draw_quad_2d(c->data.quad.x, c->data.quad.y, c->data.quad.w, c->data.quad.h,
-                               c->data.quad.u0, c->data.quad.v0, c->data.quad.u1, c->data.quad.v1,
-                               tex, c->data.quad.color);
+                r_draw_quad_2d(x, y, w, h, u0, v0, u1, v1, tex, col);
                 break;
             }
-            case RQ_2D_MESH:
-                mesh_cache_draw_dl_2d(c->data.mesh.dl_ptr, c->data.mesh.model,
-                                      c->data.mesh.has_env ? c->data.mesh.env_color : NULL);
+            case RQ_2D_MESH: {
+                const float (*model_ptr)[4] = c->data.mesh.model;
+                float imodel[4][4];
+                float env[4];
+                bool has_env = c->data.mesh.has_env;
+                if (has_env) {
+                    memcpy(env, c->data.mesh.env_color, sizeof(env));
+                }
+                if (do_interp) {
+                    const RQ2DCmd *p = find_prev_2d_cmd(prev, c->interp_key, RQ_2D_MESH);
+                    if (p && p->data.mesh.dl_ptr == c->data.mesh.dl_ptr) {
+                        if (interp_mat4(imodel, p->data.mesh.model, c->data.mesh.model, alpha)) {
+                            model_ptr = imodel;
+                        }
+                        if (has_env && p->data.mesh.has_env) {
+                            for (int k = 0; k < 4; k++) {
+                                env[k] = p->data.mesh.env_color[k] + (env[k] - p->data.mesh.env_color[k]) * alpha;
+                            }
+                        }
+                    }
+                }
+                mesh_cache_draw_dl_2d(c->data.mesh.dl_ptr, model_ptr, has_env ? env : NULL);
                 break;
-            case RQ_2D_DYNAMIC_TRIS:
-                rq_exec_dyn(&c->data.dyn, &f->dyn_verts[c->data.dyn.vert_offset],
-                            c->data.dyn.has_model ? c->data.dyn.model : NULL, true);
+            }
+            case RQ_2D_DYNAMIC_TRIS: {
+                const RQDynTrisData *d = &c->data.dyn;
+                const RenderVertex *verts = &f->dyn_verts[d->vert_offset];
+                const float (*model_ptr)[4] = d->has_model ? d->model : NULL;
+                float imodel[4][4];
+                if (do_interp) {
+                    const RQ2DCmd *p = find_prev_2d_cmd(prev, c->interp_key, RQ_2D_DYNAMIC_TRIS);
+                    if (p && p->data.dyn.vert_count == d->vert_count &&
+                        p->data.dyn.has_model == d->has_model &&
+                        d->vert_count <= (sizeof(s_interp_dyn_scratch) / sizeof(s_interp_dyn_scratch[0]))) {
+                        if (d->has_model && interp_mat4(imodel, p->data.dyn.model, d->model, alpha)) {
+                            model_ptr = imodel;
+                        }
+                        const RenderVertex *pv = &prev->dyn_verts[p->data.dyn.vert_offset];
+                        for (uint32_t v = 0; v < d->vert_count; v++) {
+                            s_interp_dyn_scratch[v] = verts[v];
+                            for (int k = 0; k < 3; k++) {
+                                s_interp_dyn_scratch[v].pos[k] = pv[v].pos[k] + (verts[v].pos[k] - pv[v].pos[k]) * alpha;
+                            }
+                            for (int k = 0; k < 4; k++) {
+                                s_interp_dyn_scratch[v].color_or_normal[k] =
+                                    pv[v].color_or_normal[k] + (verts[v].color_or_normal[k] - pv[v].color_or_normal[k]) * alpha;
+                            }
+                            for (int k = 0; k < 2; k++) {
+                                s_interp_dyn_scratch[v].uv[k] = pv[v].uv[k] + (verts[v].uv[k] - pv[v].uv[k]) * alpha;
+                            }
+                        }
+                        verts = s_interp_dyn_scratch;
+                    }
+                }
+                rq_exec_dyn(d, verts, model_ptr, true);
                 break;
+            }
         }
     }
     r_set_scissor_2d(0, 0, 0, 0);
 }
 
+static void rq_select_subframes(float alpha, const RQFrame **out_curr, const RQFrame **out_prev, float *out_alpha) {
+    const RQFrame *curr = &s_rq_frames[s_rq_curr_idx];
+    const RQFrame *mid  = &s_rq_frames[s_rq_mid_idx];
+    const RQFrame *prev = s_has_prev_frame ? &s_rq_frames[s_rq_prev_idx] : NULL;
+
+    if (alpha < 0.0f) alpha = 0.0f;
+    if (alpha > 1.0f) alpha = 1.0f;
+
+    if (!mid->has_explicit_mid) {
+        *out_curr = curr;
+        *out_prev = prev;
+        *out_alpha = alpha;
+        return;
+    }
+
+    if (alpha < 0.5f) {
+        if (prev) {
+            float sub = alpha * 2.0f;
+            if (sub <= 1e-4f) {
+                *out_curr = prev;
+                *out_prev = NULL;
+                *out_alpha = 1.0f;
+            } else if (sub >= 1.0f - 1e-4f) {
+                *out_curr = mid;
+                *out_prev = NULL;
+                *out_alpha = 1.0f;
+            } else {
+                *out_curr = mid;
+                *out_prev = prev;
+                *out_alpha = sub;
+            }
+        } else {
+            *out_curr = mid;
+            *out_prev = NULL;
+            *out_alpha = 1.0f;
+        }
+    } else {
+        float sub = (alpha - 0.5f) * 2.0f;
+        if (sub <= 1e-4f) {
+            *out_curr = mid;
+            *out_prev = NULL;
+            *out_alpha = 1.0f;
+        } else if (sub >= 1.0f - 1e-4f) {
+            *out_curr = curr;
+            *out_prev = NULL;
+            *out_alpha = 1.0f;
+        } else {
+            *out_curr = curr;
+            *out_prev = mid;
+            *out_alpha = sub;
+        }
+    }
+}
+
 void rq_execute(void) {
-    rq_execute_frame(rq_build_frame(), NULL, 1.0f);
+    rq_execute_frame(rq_build_frame_for(1), NULL, 1.0f);
 }
 
 void rq_execute_ex(float alpha) {
     if (!s_has_curr_frame) return;
-    const RQFrame *curr = &s_rq_frames[s_rq_curr_idx];
-    const RQFrame *prev = s_has_prev_frame ? &s_rq_frames[s_rq_prev_idx] : NULL;
-    rq_execute_frame(curr, prev, alpha);
+    const RQFrame *exec_curr = NULL;
+    const RQFrame *exec_prev = NULL;
+    float sub_alpha = 1.0f;
+    rq_select_subframes(alpha, &exec_curr, &exec_prev, &sub_alpha);
+    rq_execute_frame(exec_curr, exec_prev, sub_alpha);
 }
 
 void rq_execute_2d(void) {
-    rq_execute_2d_frame(rq_build_frame());
+    rq_execute_2d_frame(rq_build_frame_for(1), NULL, 1.0f);
 }
 
 uint32_t rq_get_count(void) {
-    return rq_build_frame()->cmd_count;
+    return rq_build_frame_for(1)->cmd_count;
 }
 
 /* ============================================================================
@@ -1219,14 +1581,23 @@ void gfx_render_frame_ex(float alpha) {
 
     r_begin_frame(gfx_current_dimensions.width, gfx_current_dimensions.height);
     if (s_has_curr_frame) {
-        const RQFrame *curr = &s_rq_frames[s_rq_curr_idx];
-        const RQFrame *prev = s_has_prev_frame ? &s_rq_frames[s_rq_prev_idx] : NULL;
-        if (curr->clear_col[0] != 0.0f || curr->clear_col[1] != 0.0f ||
-            curr->clear_col[2] != 0.0f || curr->clear_col[3] != 1.0f) {
-            r_clear_color(curr->clear_col[0], curr->clear_col[1], curr->clear_col[2], curr->clear_col[3]);
+        const RQFrame *exec_curr = NULL;
+        const RQFrame *exec_prev = NULL;
+        float sub_alpha = 1.0f;
+        rq_select_subframes(alpha, &exec_curr, &exec_prev, &sub_alpha);
+
+        float cc[4];
+        memcpy(cc, exec_curr->clear_col, sizeof(cc));
+        if (exec_prev && sub_alpha < 0.9999f) {
+            for (int k = 0; k < 4; k++) {
+                cc[k] = exec_prev->clear_col[k] + (cc[k] - exec_prev->clear_col[k]) * sub_alpha;
+            }
         }
-        rq_execute_frame(curr, prev, alpha);
-        rq_execute_2d_frame(curr);
+        if (cc[0] != 0.0f || cc[1] != 0.0f || cc[2] != 0.0f || cc[3] != 1.0f) {
+            r_clear_color(cc[0], cc[1], cc[2], cc[3]);
+        }
+        rq_execute_frame(exec_curr, exec_prev, sub_alpha);
+        rq_execute_2d_frame(exec_curr, exec_prev, sub_alpha);
     }
 
     r_end_frame();

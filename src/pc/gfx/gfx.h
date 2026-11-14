@@ -271,10 +271,22 @@ void rq_2d_get_env_color(float out[4]);
 void rq_set_clear_color(float r, float g, float b, float a);
 void rq_get_clear_color(float out[4]);
 
+#define RQ_TARGET_MID  0x01
+#define RQ_TARGET_CURR 0x02
+#define RQ_TARGET_BOTH (RQ_TARGET_MID | RQ_TARGET_CURR)
+
 void rq_execute(void);
 void rq_execute_ex(float alpha);
 void rq_execute_2d(void);
 void rq_commit_frame(void);
+void rq_set_target_mask(uint8_t mask);
+uint8_t rq_get_target_mask(void);
+void rq_set_active_mtx_pair(const float (*mid_mtx)[4], const float (*curr_mtx)[4]);
+void rq_push_camera_pair(const float mid_view[4][4], const float mid_proj[4][4],
+                         const float curr_view[4][4], const float curr_proj[4][4]);
+void rq_push_static_mesh_pair(const void *dl_ptr,
+                              const float mid_model[4][4], const float curr_model[4][4],
+                              bool z_buffer, uint8_t layer);
 void rq_set_interp_scope(uint64_t obj_id, uint64_t node_id);
 void rq_skip_interp_this_tick(void);
 uint32_t rq_get_count(void);

@@ -1,6 +1,8 @@
 #include <PR/ultratypes.h>
 
+#include "game/game_init.h"
 #include "game/memory.h"
+#include "game/rendering_graph_node.h"
 #include "game/segment2.h"
 #include "game/segment7.h"
 #include "intro_geo.h"
@@ -81,12 +83,15 @@ Gfx *geo_title_screen(s32 sp50, struct GraphNode *sp54, void *context) {
     f32 scaleX;                  // sp34
     f32 scaleY;                  // sp30
     f32 scaleZ;                  // sp2c
+    static Vec3f sIntroScale = { 0.0f, 0.0f, 0.0f };
+    static u32 sIntroScaleTimestamp = 0;
     graphNode = sp54;
     displayList = NULL;
     scaleTable1 = segmented_to_virtual(intro_seg7_table_0700C790);
     scaleTable2 = segmented_to_virtual(intro_seg7_table_0700C880);
     if (sp50 != 1) {
         gTitleZoomCounter = 0;
+        sIntroScaleTimestamp = 0;
     } else if (sp50 == 1) {
         graphNode->flags = (graphNode->flags & 0xFF) | 0x100;
         if (gTitleZoomCounter >= 0 && gTitleZoomCounter < INTRO_STEPS_ZOOM_IN) {
@@ -107,19 +112,37 @@ Gfx *geo_title_screen(s32 sp50, struct GraphNode *sp54, void *context) {
             scaleY = 0.0f;
             scaleZ = 0.0f;
         }
+        Vec3f scaleCurr = { scaleX, scaleY, scaleZ };
+        Vec3f scaleMid;
+        if (gGlobalTimer == sIntroScaleTimestamp + 1) {
+            interpolate_vectors(scaleMid, sIntroScale, scaleCurr);
+        } else {
+            vec3f_copy(scaleMid, scaleCurr);
+        }
+        vec3f_copy(sIntroScale, scaleCurr);
+        sIntroScaleTimestamp = gGlobalTimer;
+
         Mat4 scaleMtx = {
             { scaleX, 0.0f,   0.0f,   0.0f },
             { 0.0f,   scaleY, 0.0f,   0.0f },
             { 0.0f,   0.0f,   scaleZ, 0.0f },
             { 0.0f,   0.0f,   0.0f,   1.0f },
         };
-        Mat4 model;
+        Mat4 scaleMtxMid = {
+            { scaleMid[0], 0.0f,        0.0f,        0.0f },
+            { 0.0f,        scaleMid[1], 0.0f,        0.0f },
+            { 0.0f,        0.0f,        scaleMid[2], 0.0f },
+            { 0.0f,        0.0f,        0.0f,        1.0f },
+        };
+        Mat4 model, modelMid;
         if (context) {
             mtxf_mul(model, scaleMtx, (Vec4f *)context);
+            mtxf_mul(modelMid, scaleMtxMid, gMatStackMid[gMatStackIndex]);
         } else {
             mtxf_copy(model, scaleMtx);
+            mtxf_copy(modelMid, scaleMtxMid);
         }
-        rq_push_static_mesh(&intro_seg7_dl_0700B3A0, model, true, 1);
+        rq_push_static_mesh_pair(&intro_seg7_dl_0700B3A0, modelMid, model, true, 1);
         gTitleZoomCounter++;
     }
     return displayList;
@@ -128,19 +151,34 @@ Gfx *geo_title_screen(s32 sp50, struct GraphNode *sp54, void *context) {
 Gfx *geo_fade_transition(s32 sp40, struct GraphNode *sp44, UNUSED void *context) {
     struct GraphNode *graphNode = sp44; // sp3c
     Gfx *displayList = NULL;            // sp38
+    static s32 sPrevTitleFade = 0;
+    static u32 sPrevTitleFadeTimestamp = 0;
     if (sp40 != 1) {
         gTitleFadeCounter = 0; // D_801B985C
+        sPrevTitleFade = 0;
+        sPrevTitleFadeTimestamp = 0;
     } else if (sp40 == 1) {
         if (gTitleFadeCounter == 255) {
             graphNode->flags = (graphNode->flags & 0xFF) | 0x100;
         } else {
             graphNode->flags = (graphNode->flags & 0xFF) | 0x500;
         }
+        s32 midFade = (gGlobalTimer == sPrevTitleFadeTimestamp + 1)
+                          ? ((sPrevTitleFade + gTitleFadeCounter) / 2)
+                          : gTitleFadeCounter;
+        sPrevTitleFade = gTitleFadeCounter;
+        sPrevTitleFadeTimestamp = gGlobalTimer;
+
         float id_mat[4][4];
         rq_2d_mtx_identity();
         rq_2d_mtx_top(id_mat);
+        rq_set_target_mask(RQ_TARGET_MID);
+        rq_2d_set_env_color(255, 255, 255, (uint8_t)midFade);
+        rq_push_mesh_2d(&intro_seg7_dl_0700C6A0, id_mat);
+        rq_set_target_mask(RQ_TARGET_CURR);
         rq_2d_set_env_color(255, 255, 255, (uint8_t)gTitleFadeCounter);
         rq_push_mesh_2d(&intro_seg7_dl_0700C6A0, id_mat);
+        rq_set_target_mask(RQ_TARGET_BOTH);
         rq_2d_set_env_color(255, 255, 255, 255);
         if (gTitleZoomCounter >= 0x13) {
             gTitleFadeCounter += 0x1a;

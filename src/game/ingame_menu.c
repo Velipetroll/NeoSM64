@@ -925,17 +925,33 @@ void render_dialog_box_type(struct DialogEntry *dialog, s8 linesPerBox) {
     switch (gDialogBoxType) {
         case DIALOG_TYPE_ROTATE: // Renders a dialog black box with zoom and rotation
             if (gDialogBoxState == DIALOG_STATE_OPENING || gDialogBoxState == DIALOG_STATE_CLOSING) {
+                f32 interpScale = gDialogBoxScale + (gDialogBoxState == DIALOG_STATE_OPENING ? -1.0f : 1.0f);
+                f32 interpRot = gDialogBoxOpenTimer + (gDialogBoxState == DIALOG_STATE_OPENING ? -3.75f : 3.75f);
+                if (interpScale < 0.01f) interpScale = gDialogBoxScale;
+                rq_set_target_mask(RQ_TARGET_MID);
+                create_dl_scale_matrix(MENU_MTX_NOPUSH, 1.0 / interpScale, 1.0 / interpScale, 1.0f);
+                create_dl_rotation_matrix(MENU_MTX_NOPUSH, interpRot * 4.0f, 0, 0, 1.0f);
+                rq_set_target_mask(RQ_TARGET_CURR);
                 create_dl_scale_matrix(MENU_MTX_NOPUSH, 1.0 / gDialogBoxScale, 1.0 / gDialogBoxScale, 1.0f);
                 // convert the speed into angle
                 create_dl_rotation_matrix(MENU_MTX_NOPUSH, gDialogBoxOpenTimer * 4.0f, 0, 0, 1.0f);
+                rq_set_target_mask(RQ_TARGET_BOTH);
             }
             rq_2d_set_env_color(0, 0, 0, 150);
             break;
         case DIALOG_TYPE_ZOOM: // Renders a dialog white box with zoom
             if (gDialogBoxState == DIALOG_STATE_OPENING || gDialogBoxState == DIALOG_STATE_CLOSING) {
+                f32 interpScale = gDialogBoxScale + (gDialogBoxState == DIALOG_STATE_OPENING ? -1.0f : 1.0f);
+                if (interpScale < 0.01f) interpScale = gDialogBoxScale;
+                rq_set_target_mask(RQ_TARGET_MID);
+                create_dl_translation_matrix(MENU_MTX_NOPUSH, 65.0 - (65.0 / interpScale),
+                                              (40.0 / interpScale) - 40, 0);
+                create_dl_scale_matrix(MENU_MTX_NOPUSH, 1.0 / interpScale, 1.0 / interpScale, 1.0f);
+                rq_set_target_mask(RQ_TARGET_CURR);
                 create_dl_translation_matrix(MENU_MTX_NOPUSH, 65.0 - (65.0 / gDialogBoxScale),
                                               (40.0 / gDialogBoxScale) - 40, 0);
                 create_dl_scale_matrix(MENU_MTX_NOPUSH, 1.0 / gDialogBoxScale, 1.0 / gDialogBoxScale, 1.0f);
+                rq_set_target_mask(RQ_TARGET_BOTH);
             }
             rq_2d_set_env_color(255, 255, 255, 150);
             break;
@@ -1214,7 +1230,11 @@ void handle_dialog_text_and_pages(s8 colorMode, struct DialogEntry *dialog, s8 l
 #ifdef VERSION_EU
         gDialogY -= gDialogScrollOffsetY;
 #else
+        rq_set_target_mask(RQ_TARGET_MID);
+        create_dl_translation_matrix(MENU_MTX_NOPUSH, 0, (f32)(gDialogScrollOffsetY + dialog->linesPerBox), 0);
+        rq_set_target_mask(RQ_TARGET_CURR);
         create_dl_translation_matrix(MENU_MTX_NOPUSH, 0, (f32) gDialogScrollOffsetY, 0);
+        rq_set_target_mask(RQ_TARGET_BOTH);
 #endif
     }
 

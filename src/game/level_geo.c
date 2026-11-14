@@ -32,7 +32,8 @@ Gfx *geo_envfx_main(s32 callContext, struct GraphNode *node, Mat4 mtxf) {
             vec3f_to_vec3s(camTo, gCurGraphNodeCamera->focus);
             vec3f_to_vec3s(camFrom, gCurGraphNodeCamera->pos);
             vec3f_to_vec3s(marioPos, gPlayerCameraState->pos);
-            envfx_set_model_matrix_gl33((const float (*)[4])mtxf);
+            envfx_set_model_matrix_pair_gl33((const float (*)[4])gMatStackMid[gMatStackIndex],
+                                             (const float (*)[4])mtxf);
             particleList = envfx_update_particles(snowMode, marioPos, camTo, camFrom);
             if (particleList != NULL) {
                 execNode->fnNode.node.flags = (execNode->fnNode.node.flags & 0xFF) | 0x400;

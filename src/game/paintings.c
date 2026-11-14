@@ -14,6 +14,7 @@
 #include "moving_texture.h"
 #include "object_list_processor.h"
 #include "paintings.h"
+#include "rendering_graph_node.h"
 #include "save_file.h"
 #include "segment2.h"
 #include <math.h>
@@ -193,6 +194,12 @@ struct Painting **sPaintingGroups[] = {
 
 s16 gPaintingUpdateCounter = 1;
 s16 gLastPaintingUpdateCounter = 0;
+
+static RenderVertex sLastPaintingVertices[2 * 264 * 3];
+static u32 sLastPaintingVerticesTimestamp = 0;
+static u32 sLastPaintingFrame = 0;
+static u8 sPaintingConsecutiveFrame = 0;
+static size_t sPaintingVerticesOffset = 0;
 
 /**
  * Stop paintings in paintingGroup from rippling if their id is different from *idptr.
@@ -857,11 +864,27 @@ static void painting_compute_model_gl33(struct Painting *painting, Mat4 parent_m
 static void render_painting_gl33(const u8 *img, s16 tWidth, s16 tHeight, s16 *textureMap,
                                  s16 mapVerts, s16 mapTris, u8 alpha,
                                  const StaticMaterial *mat, uint8_t cms, uint8_t cmt,
-                                 const float model[4][4], uint8_t layer) {
+                                 const float modelMid[4][4], const float modelCurr[4][4],
+                                 uint8_t layer) {
     if (mapTris <= 0) return;
     size_t numVtx = (size_t)mapTris * 3;
     RenderVertex *verts = (RenderVertex *)malloc(numVtx * sizeof(RenderVertex));
-    if (!verts) return;
+    RenderVertex *vertsMid = (RenderVertex *)malloc(numVtx * sizeof(RenderVertex));
+    if (!verts || !vertsMid) {
+        free(verts);
+        free(vertsMid);
+        return;
+    }
+
+    if (sLastPaintingFrame != gGlobalTimer) {
+        sPaintingConsecutiveFrame = (gGlobalTimer == sLastPaintingVerticesTimestamp + 1);
+        sPaintingVerticesOffset = 0;
+        sLastPaintingFrame = gGlobalTimer;
+        sLastPaintingVerticesTimestamp = gGlobalTimer;
+    }
+    if (sPaintingVerticesOffset + numVtx > (sizeof(sLastPaintingVertices) / sizeof(sLastPaintingVertices[0]))) {
+        sPaintingVerticesOffset = 0;
+    }
 
     s32 baseIdx = mapVerts * 3 + 2;
     for (size_t k = 0; k < numVtx; k++) {
@@ -879,13 +902,33 @@ static void render_painting_gl33(const u8 *img, s16 tWidth, s16 tHeight, s16 *te
         verts[k].color_or_normal[3] = alpha / 255.0f;
         verts[k].uv[0] = (float)tx / 32.0f;
         verts[k].uv[1] = (float)ty / 32.0f;
-    }
 
-    rq_push_dynamic_tris_layered(verts, numVtx, mat, model, img,
+        vertsMid[k] = verts[k];
+        if (sPaintingConsecutiveFrame) {
+            const RenderVertex *prev = &sLastPaintingVertices[sPaintingVerticesOffset + k];
+            for (int i = 0; i < 3; i++) {
+                vertsMid[k].pos[i] = (verts[k].pos[i] + prev->pos[i]) * 0.5f;
+                vertsMid[k].color_or_normal[i] =
+                    (verts[k].color_or_normal[i] + prev->color_or_normal[i]) * 0.5f;
+            }
+        }
+        sLastPaintingVertices[sPaintingVerticesOffset + k] = verts[k];
+    }
+    sPaintingVerticesOffset += numVtx;
+
+    rq_set_target_mask(RQ_TARGET_MID);
+    rq_push_dynamic_tris_layered(vertsMid, numVtx, mat, modelMid, img,
                                  G_IM_FMT_RGBA, G_IM_SIZ_16b,
                                  (uint32_t)tWidth, (uint32_t)tHeight,
                                  cms, cmt, true, layer);
+    rq_set_target_mask(RQ_TARGET_CURR);
+    rq_push_dynamic_tris_layered(verts, numVtx, mat, modelCurr, img,
+                                 G_IM_FMT_RGBA, G_IM_SIZ_16b,
+                                 (uint32_t)tWidth, (uint32_t)tHeight,
+                                 cms, cmt, true, layer);
+    rq_set_target_mask(RQ_TARGET_BOTH);
     free(verts);
+    free(vertsMid);
 }
 
 static void painting_ripple_image_gl33(struct Painting *painting, Mat4 parent_mtx, uint8_t layer) {
@@ -897,8 +940,9 @@ static void painting_ripple_image_gl33(struct Painting *painting, Mat4 parent_mt
     s16 **textureMaps = segmented_to_virtual(painting->textureMaps);
     u8 **textures = segmented_to_virtual(painting->textureArray);
 
-    float model[4][4];
+    float model[4][4], modelMid[4][4];
     painting_compute_model_gl33(painting, parent_mtx, model);
+    painting_compute_model_gl33(painting, gMatStackMid[gMatStackIndex], modelMid);
 
     StaticMaterial mat;
     memset(&mat, 0, sizeof(mat));
@@ -923,7 +967,7 @@ static void painting_ripple_image_gl33(struct Painting *painting, Mat4 parent_mt
         s16 meshTris = textureMap[meshVerts * 3 + 1];
         render_painting_gl33(segmented_to_virtual((void *)textures[i]), tWidth, tHeight,
                              textureMap, meshVerts, meshTris, painting->alpha,
-                             &mat, G_TX_CLAMP, G_TX_CLAMP, model, layer);
+                             &mat, G_TX_CLAMP, G_TX_CLAMP, modelMid, model, layer);
     }
 
     painting_update_ripple_state(painting);
@@ -936,8 +980,9 @@ static void painting_ripple_env_mapped_gl33(struct Painting *painting, Mat4 pare
     s16 **textureMaps = segmented_to_virtual(painting->textureMaps);
     u8 **tArray = segmented_to_virtual(painting->textureArray);
 
-    float model[4][4];
+    float model[4][4], modelMid[4][4];
     painting_compute_model_gl33(painting, parent_mtx, model);
+    painting_compute_model_gl33(painting, gMatStackMid[gMatStackIndex], modelMid);
 
     StaticMaterial mat;
     memset(&mat, 0, sizeof(mat));
@@ -961,7 +1006,7 @@ static void painting_ripple_env_mapped_gl33(struct Painting *painting, Mat4 pare
     s16 meshTris = textureMap[meshVerts * 3 + 1];
     render_painting_gl33(segmented_to_virtual((void *)tArray[0]), tWidth, tHeight,
                          textureMap, meshVerts, meshTris, painting->alpha,
-                         &mat, G_TX_WRAP, G_TX_WRAP, model, layer);
+                         &mat, G_TX_WRAP, G_TX_WRAP, modelMid, model, layer);
 
     painting_update_ripple_state(painting);
 }
@@ -990,9 +1035,10 @@ static void display_painting_rippling_gl33(struct Painting *painting, Mat4 paren
 }
 
 static void display_painting_not_rippling_gl33(struct Painting *painting, Mat4 parent_mtx, uint8_t layer) {
-    float model[4][4];
+    float model[4][4], modelMid[4][4];
     painting_compute_model_gl33(painting, parent_mtx, model);
-    rq_push_static_mesh(painting->normalDisplayList, model, true, layer);
+    painting_compute_model_gl33(painting, gMatStackMid[gMatStackIndex], modelMid);
+    rq_push_static_mesh_pair(painting->normalDisplayList, modelMid, model, true, layer);
 }
 
 /**

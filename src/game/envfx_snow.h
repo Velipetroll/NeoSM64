@@ -25,7 +25,7 @@ struct EnvFxParticle {
     s32 angleAndDist[2]; // for whirpools, [0] = angle from center, [1] = distance from center
     s32 unusedBubbleVar; // set to zero for bubbles when respawning, never used elsewhere
     s32 bubbleY; // for Bubbles, yPos is always set to this
-    s8 filler20[56 - 0x20];
+    u32 spawnTimestamp;
 };
 
 extern s8 gEnvFxMode;
@@ -37,7 +37,9 @@ extern s16 gSnowParticleCount;
 
 Gfx *envfx_update_particles(s32 snowMode, Vec3s marioPos, Vec3s camTo, Vec3s camFrom);
 void envfx_set_model_matrix_gl33(const float model[4][4]);
+void envfx_set_model_matrix_pair_gl33(const float mid[4][4], const float curr[4][4]);
 const float (*envfx_get_model_matrix_gl33(void))[4];
+const float (*envfx_get_model_matrix_mid_gl33(void))[4];
 void orbit_from_positions(Vec3s from, Vec3s to, s16 *radius, s16 *pitch, s16 *yaw);
 void rotate_triangle_vertices(Vec3s vertex1, Vec3s vertex2, Vec3s vertex3, s16 pitch, s16 yaw);
 

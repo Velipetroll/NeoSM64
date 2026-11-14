@@ -62,6 +62,9 @@ static struct UnusedHUDStruct sUnusedHUDValues = { 0x00, 0x0A, 0x00 };
 
 static struct CameraHUD sCameraHUD = { CAM_STATUS_NONE };
 
+static u32 sPowerMeterLastRenderTimestamp;
+static s16 sPowerMeterLastY;
+
 /**
  * Renders a rgba16 16x16 glyph texture from a table list.
  */
@@ -80,10 +83,7 @@ void render_hud_small_tex_lut(s32 x, s32 y, u8 *texture) {
                     G_IM_FMT_RGBA, G_IM_SIZ_16b, 8, 8, white);
 }
 
-/**
- * Renders power meter health segment texture using a table list.
- */
-void render_power_meter_health_segment(s16 numHealthWedges) {
+static void render_power_meter_health_segment_at(s16 numHealthWedges, f32 y) {
     u8 *(*healthLUT)[];
 
     healthLUT = segmented_to_virtual(&power_meter_health_segments_lut);
@@ -106,7 +106,7 @@ void render_power_meter_health_segment(s16 numHealthWedges) {
         {1.0f, 0.0f, 0.0f, 0.0f},
         {0.0f, 1.0f, 0.0f, 0.0f},
         {0.0f, 0.0f, 1.0f, 0.0f},
-        {(f32) sPowerMeterHUD.x, (f32) sPowerMeterHUD.y, 0.0f, 1.0f},
+        {(f32) sPowerMeterHUD.x, y, 0.0f, 1.0f},
     };
     rq_push_dynamic_tris_2d(verts, 6, &mat, model,
                             (*healthLUT)[numHealthWedges - 1],
@@ -115,20 +115,52 @@ void render_power_meter_health_segment(s16 numHealthWedges) {
 }
 
 /**
+ * Renders power meter health segment texture using a table list.
+ */
+void render_power_meter_health_segment(s16 numHealthWedges) {
+    render_power_meter_health_segment_at(numHealthWedges, (f32) sPowerMeterHUD.y);
+}
+
+/**
  * Renders power meter display lists.
  * That includes the "POWER" base and the colored health segment textures.
  */
 void render_dl_power_meter(s16 numHealthWedges) {
-    float model[4][4] = {
+    f32 interpolatedY;
+    if (gGlobalTimer == sPowerMeterLastRenderTimestamp + 1) {
+        interpolatedY = (sPowerMeterLastY + sPowerMeterHUD.y) / 2.0f;
+    } else {
+        interpolatedY = (f32) sPowerMeterHUD.y;
+    }
+    sPowerMeterLastY = sPowerMeterHUD.y;
+    sPowerMeterLastRenderTimestamp = gGlobalTimer;
+
+    float modelMid[4][4] = {
+        {1.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 1.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 1.0f, 0.0f},
+        {(f32) sPowerMeterHUD.x, interpolatedY, 0.0f, 1.0f},
+    };
+    float modelCurr[4][4] = {
         {1.0f, 0.0f, 0.0f, 0.0f},
         {0.0f, 1.0f, 0.0f, 0.0f},
         {0.0f, 0.0f, 1.0f, 0.0f},
         {(f32) sPowerMeterHUD.x, (f32) sPowerMeterHUD.y, 0.0f, 1.0f},
     };
-    rq_push_mesh_2d(&dl_power_meter_base, model);
+
+    rq_set_target_mask(RQ_TARGET_MID);
+    rq_push_mesh_2d(&dl_power_meter_base, modelMid);
     if (numHealthWedges != 0) {
-        render_power_meter_health_segment(numHealthWedges);
+        render_power_meter_health_segment_at(numHealthWedges, interpolatedY);
     }
+
+    rq_set_target_mask(RQ_TARGET_CURR);
+    rq_push_mesh_2d(&dl_power_meter_base, modelCurr);
+    if (numHealthWedges != 0) {
+        render_power_meter_health_segment_at(numHealthWedges, (f32) sPowerMeterHUD.y);
+    }
+
+    rq_set_target_mask(RQ_TARGET_BOTH);
 }
 
 /**

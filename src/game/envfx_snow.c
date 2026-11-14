@@ -15,11 +15,24 @@
 #include "textures.h"
 #include "pc/gfx/gfx.h"
 static float sEnvfxModel[4][4];
+static float sEnvfxModelMid[4][4];
+static f32 sPrevSnowVerts[140 * 3][3];
+static s16 sPrevSnowParticleCount = 0;
+static u32 sPrevSnowTimestamp = 0;
+
 void envfx_set_model_matrix_gl33(const float model[4][4]) {
     memcpy(sEnvfxModel, model, sizeof(sEnvfxModel));
+    memcpy(sEnvfxModelMid, model, sizeof(sEnvfxModelMid));
+}
+void envfx_set_model_matrix_pair_gl33(const float model_mid[4][4], const float model_curr[4][4]) {
+    memcpy(sEnvfxModelMid, model_mid ? model_mid : model_curr, sizeof(sEnvfxModelMid));
+    memcpy(sEnvfxModel, model_curr, sizeof(sEnvfxModel));
 }
 const float (*envfx_get_model_matrix_gl33(void))[4] {
     return sEnvfxModel;
+}
+const float (*envfx_get_model_matrix_mid_gl33(void))[4] {
+    return sEnvfxModelMid;
 }
 
 /**
@@ -224,6 +237,7 @@ void envfx_update_snow_normal(s32 snowCylinderX, s32 snowCylinderY, s32 snowCyli
                 400.0f * random_float() - 200.0f + snowCylinderZ + (s16)(deltaZ * 2);
             (gEnvFxBuffer + i)->yPos = 200.0f * random_float() + snowCylinderY;
             (gEnvFxBuffer + i)->isAlive = 1;
+            (gEnvFxBuffer + i)->spawnTimestamp = gGlobalTimer;
         } else {
             (gEnvFxBuffer + i)->xPos += random_float() * 2 - 1.0f + (s16)(deltaX / 1.2);
             (gEnvFxBuffer + i)->yPos -= 2 -(s16)(deltaY * 0.8);
@@ -258,6 +272,7 @@ void envfx_update_snow_blizzard(s32 snowCylinderX, s32 snowCylinderY, s32 snowCy
                 400.0f * random_float() - 200.0f + snowCylinderZ + (s16)(deltaZ * 2);
             (gEnvFxBuffer + i)->yPos = 400.0f * random_float() - 200.0f + snowCylinderY;
             (gEnvFxBuffer + i)->isAlive = 1;
+            (gEnvFxBuffer + i)->spawnTimestamp = gGlobalTimer;
         } else {
             (gEnvFxBuffer + i)->xPos += random_float() * 2 - 1.0f + (s16)(deltaX / 1.2) + 20.0f;
             (gEnvFxBuffer + i)->yPos -= 5 -(s16)(deltaY * 0.8);
@@ -301,6 +316,7 @@ void envfx_update_snow_water(s32 snowCylinderX, s32 snowCylinderY, s32 snowCylin
             (gEnvFxBuffer + i)->zPos = 400.0f * random_float() - 200.0f + snowCylinderZ;
             (gEnvFxBuffer + i)->yPos = 400.0f * random_float() - 200.0f + snowCylinderY;
             (gEnvFxBuffer + i)->isAlive = 1;
+            (gEnvFxBuffer + i)->spawnTimestamp = gGlobalTimer;
         }
     }
 }
@@ -481,13 +497,16 @@ Gfx *envfx_update_snow(s32 snowMode, Vec3s marioPos, Vec3s camFrom, Vec3s camTo)
         const void *tex = (snowMode == ENVFX_SNOW_WATER) ? (const void *)effect_0B006AD8
                                                          : (const void *)effect_0B00684C;
         RenderVertex batch[150];
+        RenderVertex batchMid[150];
         s32 idx = 0;
+        u8 prevValid = (gGlobalTimer == sPrevSnowTimestamp + 1);
         while (idx < gSnowParticleCount) {
             s32 count = gSnowParticleCount - idx;
             if (count > 50) count = 50;
             for (s32 k = 0; k < count; k++) {
                 struct EnvFxParticle *p = &gEnvFxBuffer[idx + k];
                 RenderVertex *rv = &batch[k * 3];
+                RenderVertex *rvMid = &batchMid[k * 3];
                 rv[0].pos[0] = (float)(p->xPos + vertex1.x);
                 rv[0].pos[1] = (float)(p->yPos + vertex1.y);
                 rv[0].pos[2] = (float)(p->zPos + vertex1.z);
@@ -508,13 +527,35 @@ Gfx *envfx_update_snow(s32 snowMode, Vec3s marioPos, Vec3s camFrom, Vec3s camTo)
                     rv[c].color_or_normal[1] = 1.0f;
                     rv[c].color_or_normal[2] = 1.0f;
                     rv[c].color_or_normal[3] = 1.0f;
+                    rvMid[c] = rv[c];
+
+                    s32 pIdx = idx + k;
+                    if (pIdx < 140) {
+                        s32 vIdx = pIdx * 3 + c;
+                        if (prevValid && pIdx < sPrevSnowParticleCount && gGlobalTimer != p->spawnTimestamp) {
+                            rvMid[c].pos[0] = (sPrevSnowVerts[vIdx][0] + rv[c].pos[0]) * 0.5f;
+                            rvMid[c].pos[1] = (sPrevSnowVerts[vIdx][1] + rv[c].pos[1]) * 0.5f;
+                            rvMid[c].pos[2] = (sPrevSnowVerts[vIdx][2] + rv[c].pos[2]) * 0.5f;
+                        }
+                        sPrevSnowVerts[vIdx][0] = rv[c].pos[0];
+                        sPrevSnowVerts[vIdx][1] = rv[c].pos[1];
+                        sPrevSnowVerts[vIdx][2] = rv[c].pos[2];
+                    }
                 }
             }
+            rq_set_target_mask(RQ_TARGET_MID);
+            rq_push_dynamic_tris_layered(batchMid, (size_t)(count * 3), &mat, sEnvfxModelMid,
+                                         tex, G_IM_FMT_RGBA, G_IM_SIZ_16b, 16, 16,
+                                         G_TX_WRAP, G_TX_WRAP, true, 4);
+            rq_set_target_mask(RQ_TARGET_CURR);
             rq_push_dynamic_tris_layered(batch, (size_t)(count * 3), &mat, sEnvfxModel,
                                          tex, G_IM_FMT_RGBA, G_IM_SIZ_16b, 16, 16,
                                          G_TX_WRAP, G_TX_WRAP, true, 4);
+            rq_set_target_mask(RQ_TARGET_BOTH);
             idx += count;
         }
+        sPrevSnowParticleCount = gSnowParticleCount;
+        sPrevSnowTimestamp = gGlobalTimer;
     }
 
     return gfxStart;

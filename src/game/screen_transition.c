@@ -32,18 +32,25 @@ s32 set_and_reset_transition_fade_timer(s8 fadeTimer, u8 transTime) {
     return reset;
 }
 
-u8 set_transition_color_fade_alpha(s8 fadeType, s8 fadeTimer, u8 transTime) {
+u8 set_transition_color_fade_alpha_interp(s8 fadeType, s8 fadeTimer, f32 interpolationFraction, u8 transTime) {
     u8 time;
+    f32 cnt = (sTransitionColorFadeCount[fadeTimer] == 0)
+                  ? 0.0f
+                  : (sTransitionColorFadeCount[fadeTimer] - 1 + interpolationFraction);
 
     switch (fadeType) {
         case 0:
-            time = (f32) sTransitionColorFadeCount[fadeTimer] * 255.0 / (f32)(transTime - 1) + 0.5; // fade in
+            time = cnt * 255.0f / (f32)(transTime - 1) + 0.5f; // fade in
             break;
         case 1:
-            time = (1.0 - sTransitionColorFadeCount[fadeTimer] / (f32)(transTime - 1)) * 255.0 + 0.5; // fade out
+            time = (1.0f - cnt / (f32)(transTime - 1)) * 255.0f + 0.5f; // fade out
             break;
     }
     return time;
+}
+
+u8 set_transition_color_fade_alpha(s8 fadeType, s8 fadeTimer, u8 transTime) {
+    return set_transition_color_fade_alpha_interp(fadeType, fadeTimer, 1.0f, transTime);
 }
 
 Vtx *vertex_transition_color(struct WarpTransitionData *transData, u8 alpha) {
@@ -62,38 +69,56 @@ Vtx *vertex_transition_color(struct WarpTransitionData *transData, u8 alpha) {
     return verts;
 }
 
-s32 dl_transition_color(s8 fadeTimer, u8 transTime, struct WarpTransitionData *transData, u8 alpha) {
-    float col[4] = {
+s32 dl_transition_color_ex(s8 fadeTimer, u8 transTime, struct WarpTransitionData *transData, u8 alphaMid, u8 alphaCurr) {
+    float x_left = GFX_DIMENSIONS_FROM_LEFT_EDGE(0);
+    float x_right = GFX_DIMENSIONS_FROM_RIGHT_EDGE(0);
+    float colMid[4] = {
         transData->red / 255.0f,
         transData->green / 255.0f,
         transData->blue / 255.0f,
-        alpha / 255.0f
+        alphaMid / 255.0f
     };
-    float x_left = GFX_DIMENSIONS_FROM_LEFT_EDGE(0);
-    float x_right = GFX_DIMENSIONS_FROM_RIGHT_EDGE(0);
+    float colCurr[4] = {
+        transData->red / 255.0f,
+        transData->green / 255.0f,
+        transData->blue / 255.0f,
+        alphaCurr / 255.0f
+    };
+    rq_set_target_mask(RQ_TARGET_MID);
     rq_push_quad_2d(x_left, 0.0f, x_right - x_left, (float)SCREEN_HEIGHT,
-                    NULL, 0, 0, 0, 0, col);
+                    NULL, 0, 0, 0, 0, colMid);
+    rq_set_target_mask(RQ_TARGET_CURR);
+    rq_push_quad_2d(x_left, 0.0f, x_right - x_left, (float)SCREEN_HEIGHT,
+                    NULL, 0, 0, 0, 0, colCurr);
+    rq_set_target_mask(RQ_TARGET_BOTH);
     return set_and_reset_transition_fade_timer(fadeTimer, transTime);
 }
 
-s32 render_fade_transition_from_color(s8 fadeTimer, u8 transTime, struct WarpTransitionData *transData) {
-    u8 alpha = set_transition_color_fade_alpha(1, fadeTimer, transTime);
+s32 dl_transition_color(s8 fadeTimer, u8 transTime, struct WarpTransitionData *transData, u8 alpha) {
+    return dl_transition_color_ex(fadeTimer, transTime, transData, alpha, alpha);
+}
 
-    return dl_transition_color(fadeTimer, transTime, transData, alpha);
+s32 render_fade_transition_from_color(s8 fadeTimer, u8 transTime, struct WarpTransitionData *transData) {
+    u8 alphaMid = set_transition_color_fade_alpha_interp(1, fadeTimer, 0.5f, transTime);
+    u8 alphaCurr = set_transition_color_fade_alpha_interp(1, fadeTimer, 1.0f, transTime);
+
+    return dl_transition_color_ex(fadeTimer, transTime, transData, alphaMid, alphaCurr);
 }
 
 s32 render_fade_transition_into_color(s8 fadeTimer, u8 transTime, struct WarpTransitionData *transData) {
-    u8 alpha = set_transition_color_fade_alpha(0, fadeTimer, transTime);
+    u8 alphaMid = set_transition_color_fade_alpha_interp(0, fadeTimer, 0.5f, transTime);
+    u8 alphaCurr = set_transition_color_fade_alpha_interp(0, fadeTimer, 1.0f, transTime);
 
-    return dl_transition_color(fadeTimer, transTime, transData, alpha);
+    return dl_transition_color_ex(fadeTimer, transTime, transData, alphaMid, alphaCurr);
 }
 
-s16 calc_tex_transition_radius(s8 fadeTimer, s8 transTime, struct WarpTransitionData *transData) {
+s16 calc_tex_transition_radius(s8 fadeTimer, f32 interpolationFraction, s8 transTime, struct WarpTransitionData *transData) {
     f32 texRadius = transData->endTexRadius - transData->startTexRadius;
-    f32 radiusTime = sTransitionColorFadeCount[fadeTimer] * texRadius / (f32)(transTime - 1);
+    f32 radiusTime = (sTransitionColorFadeCount[fadeTimer] == 0 ? 0.0f
+                      : sTransitionColorFadeCount[fadeTimer] - 1 + interpolationFraction) * texRadius / (f32)(transTime - 1);
     f32 result = transData->startTexRadius + radiusTime;
 
-    return (s16)(result + 0.5);;
+    return (s16)(result + 0.5);
 }
 
 f32 calc_tex_transition_time(s8 fadeTimer, s8 transTime, struct WarpTransitionData *transData) {
@@ -204,9 +229,12 @@ s32 render_textured_transition(s8 fadeTimer, s8 transTime, struct WarpTransition
     u16 texTransPos = convert_tex_transition_angle_to_pos(transData);
     s16 centerTransX = center_tex_transition_x(transData, texTransTime, texTransPos);
     s16 centerTransY = center_tex_transition_y(transData, texTransTime, texTransPos);
-    s16 texTransRadius = calc_tex_transition_radius(fadeTimer, transTime, transData);
+    s16 texTransRadius = calc_tex_transition_radius(fadeTimer, 1.0f, transTime, transData);
+    s16 texTransRadiusMid = calc_tex_transition_radius(fadeTimer, 0.5f, transTime, transData);
     Vtx verts[8];
+    Vtx vertsMid[8];
     load_tex_transition_vertex(verts, fadeTimer, transData, centerTransX, centerTransY, texTransRadius, transTexType);
+    load_tex_transition_vertex(vertsMid, fadeTimer, transData, centerTransX, centerTransY, texTransRadiusMid, transTexType);
 
     static const u8 filled_idx[24] = {
         0, 4, 1,  1, 4, 5,
@@ -222,7 +250,6 @@ s32 render_textured_transition(s8 fadeTimer, s8 transTime, struct WarpTransition
     mat_fill.cc_w0 = cc_shade.words.w0;
     mat_fill.cc_w1 = cc_shade.words.w1;
     mat_fill.other_mode_l = G_RM_AA_OPA_SURF;
-    push_indexed_verts_2d(verts, filled_idx, 8, &mat_fill, NULL, 0, 0, 0, 0, 0, 0, false);
 
     StaticMaterial mat_tex;
     memset(&mat_tex, 0, sizeof(mat_tex));
@@ -232,8 +259,18 @@ s32 render_textured_transition(s8 fadeTimer, s8 transTime, struct WarpTransition
     mat_tex.other_mode_l = FORCE_BL;
     u32 tex_w = (transTexType == TRANS_TYPE_MIRROR) ? 32 : 64;
     u8 cm = (transTexType == TRANS_TYPE_MIRROR) ? (G_TX_WRAP | G_TX_MIRROR) : G_TX_CLAMP;
+
+    rq_set_target_mask(RQ_TARGET_MID);
+    push_indexed_verts_2d(vertsMid, filled_idx, 8, &mat_fill, NULL, 0, 0, 0, 0, 0, 0, false);
+    push_indexed_verts_2d(vertsMid, quad_idx, 2, &mat_tex, sTextureTransitionID[texID],
+                          G_IM_FMT_IA, G_IM_SIZ_8b, tex_w, 64, cm, cm, true);
+
+    rq_set_target_mask(RQ_TARGET_CURR);
+    push_indexed_verts_2d(verts, filled_idx, 8, &mat_fill, NULL, 0, 0, 0, 0, 0, 0, false);
     push_indexed_verts_2d(verts, quad_idx, 2, &mat_tex, sTextureTransitionID[texID],
                           G_IM_FMT_IA, G_IM_SIZ_8b, tex_w, 64, cm, cm, true);
+
+    rq_set_target_mask(RQ_TARGET_BOTH);
 
     sTransitionTextureFadeCount[fadeTimer] += transData->texTimer;
     return set_and_reset_transition_fade_timer(fadeTimer, transTime);

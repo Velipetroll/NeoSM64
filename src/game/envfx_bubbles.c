@@ -10,8 +10,11 @@
 #include "engine/behavior_script.h"
 #include "audio/external.h"
 #include "textures.h"
+#include "rendering_graph_node.h"
 #include <string.h>
 #include "pc/gfx/gfx.h"
+
+static Vec3s sPrevBubblePositions[60];
 
 /**
  * This file implements environment effects that are not snow:
@@ -243,6 +246,7 @@ void envfx_update_whirlpool(void) {
             (gEnvFxBuffer + i)->yPos = (i + gEnvFxBuffer)->bubbleY;
             (gEnvFxBuffer + i)->unusedBubbleVar = 0;
             (gEnvFxBuffer + i)->isAlive = 1;
+            (gEnvFxBuffer + i)->spawnTimestamp = gGlobalTimer;
 
             envfx_rotate_around_whirlpool(&(gEnvFxBuffer + i)->xPos, &(gEnvFxBuffer + i)->yPos,
                                           &(gEnvFxBuffer + i)->zPos);
@@ -301,6 +305,7 @@ void envfx_update_jetstream(void) {
                 + coss((gEnvFxBuffer + i)->angleAndDist[0]) * (gEnvFxBuffer + i)->angleAndDist[1];
             (gEnvFxBuffer + i)->yPos =
                 gEnvFxBubbleConfig[ENVFX_STATE_SRC_Y] + (random_float() * 400.0f - 200.0f);
+            (gEnvFxBuffer + i)->spawnTimestamp = gGlobalTimer;
         } else {
             (gEnvFxBuffer + i)->angleAndDist[1] += 10;
             (gEnvFxBuffer + i)->xPos += sins((gEnvFxBuffer + i)->angleAndDist[0]) * 10.0f;
@@ -508,6 +513,12 @@ Gfx *envfx_update_bubble_particles(s32 mode, UNUSED Vec3s marioPos, Vec3s camFro
     Vec3s vertex1;
     Vec3s vertex2;
     Vec3s vertex3;
+    Vec3s interpolatedVertices[3];
+
+    static Vec3s prevVertex1;
+    static Vec3s prevVertex2;
+    static Vec3s prevVertex3;
+    static u32 prevTimestamp;
 
     Gfx *gfxStart;
 
@@ -515,6 +526,21 @@ Gfx *envfx_update_bubble_particles(s32 mode, UNUSED Vec3s marioPos, Vec3s camFro
     orbit_from_positions(camTo, camFrom, &radius, &pitch, &yaw);
     envfx_bubbles_update_switch(mode, camTo, vertex1, vertex2, vertex3);
     rotate_triangle_vertices(vertex1, vertex2, vertex3, pitch, yaw);
+
+    u8 prevValid = (gGlobalTimer == prevTimestamp + 1);
+    if (prevValid) {
+        interpolate_vectors_s16(interpolatedVertices[0], prevVertex1, vertex1);
+        interpolate_vectors_s16(interpolatedVertices[1], prevVertex2, vertex2);
+        interpolate_vectors_s16(interpolatedVertices[2], prevVertex3, vertex3);
+    } else {
+        vec3s_copy(interpolatedVertices[0], vertex1);
+        vec3s_copy(interpolatedVertices[1], vertex2);
+        vec3s_copy(interpolatedVertices[2], vertex3);
+    }
+    vec3s_copy(prevVertex1, vertex1);
+    vec3s_copy(prevVertex2, vertex2);
+    vec3s_copy(prevVertex3, vertex3);
+    prevTimestamp = gGlobalTimer;
 
     StaticMaterial mat;
     memset(&mat, 0, sizeof(mat));
@@ -550,9 +576,11 @@ Gfx *envfx_update_bubble_particles(s32 mode, UNUSED Vec3s marioPos, Vec3s camFro
         s32 count = sBubbleParticleMaxCount - i;
         if (count > 5) count = 5;
         RenderVertex rv[15];
+        RenderVertex rvMid[15];
         for (s32 k = 0; k < count; k++) {
             struct EnvFxParticle *p = &gEnvFxBuffer[i + k];
             RenderVertex *tri = &rv[k * 3];
+            RenderVertex *triMid = &rvMid[k * 3];
             tri[0].pos[0] = (float)(p->xPos + vertex1[0]);
             tri[0].pos[1] = (float)(p->yPos + vertex1[1]);
             tri[0].pos[2] = (float)(p->zPos + vertex1[2]);
@@ -562,6 +590,25 @@ Gfx *envfx_update_bubble_particles(s32 mode, UNUSED Vec3s marioPos, Vec3s camFro
             tri[2].pos[0] = (float)(p->xPos + vertex3[0]);
             tri[2].pos[1] = (float)(p->yPos + vertex3[1]);
             tri[2].pos[2] = (float)(p->zPos + vertex3[2]);
+
+            f32 midX = (f32)p->xPos;
+            f32 midY = (f32)p->yPos;
+            f32 midZ = (f32)p->zPos;
+            if (prevValid && gGlobalTimer != p->spawnTimestamp && mode != ENVFX_LAVA_BUBBLES && (i + k) < 60) {
+                midX = (sPrevBubblePositions[i + k][0] + p->xPos) * 0.5f;
+                midY = (sPrevBubblePositions[i + k][1] + p->yPos) * 0.5f;
+                midZ = (sPrevBubblePositions[i + k][2] + p->zPos) * 0.5f;
+            }
+            triMid[0].pos[0] = midX + interpolatedVertices[0][0];
+            triMid[0].pos[1] = midY + interpolatedVertices[0][1];
+            triMid[0].pos[2] = midZ + interpolatedVertices[0][2];
+            triMid[1].pos[0] = midX + interpolatedVertices[1][0];
+            triMid[1].pos[1] = midY + interpolatedVertices[1][1];
+            triMid[1].pos[2] = midZ + interpolatedVertices[1][2];
+            triMid[2].pos[0] = midX + interpolatedVertices[2][0];
+            triMid[2].pos[1] = midY + interpolatedVertices[2][1];
+            triMid[2].pos[2] = midZ + interpolatedVertices[2][2];
+
             for (int c = 0; c < 3; c++) {
                 tri[c].color_or_normal[0] = 1.0f;
                 tri[c].color_or_normal[1] = 1.0f;
@@ -569,12 +616,30 @@ Gfx *envfx_update_bubble_particles(s32 mode, UNUSED Vec3s marioPos, Vec3s camFro
                 tri[c].color_or_normal[3] = 1.0f;
                 tri[c].uv[0] = uvs[c][0];
                 tri[c].uv[1] = uvs[c][1];
+                triMid[c].color_or_normal[0] = 1.0f;
+                triMid[c].color_or_normal[1] = 1.0f;
+                triMid[c].color_or_normal[2] = 1.0f;
+                triMid[c].color_or_normal[3] = 1.0f;
+                triMid[c].uv[0] = uvs[c][0];
+                triMid[c].uv[1] = uvs[c][1];
             }
         }
+        rq_set_target_mask(RQ_TARGET_MID);
+        rq_push_dynamic_tris_layered(rvMid, (size_t)(count * 3), &mat,
+                                     envfx_get_model_matrix_mid_gl33(), tex,
+                                     G_IM_FMT_RGBA, G_IM_SIZ_16b, 32, 32,
+                                     G_TX_CLAMP, G_TX_CLAMP, true, 4);
+        rq_set_target_mask(RQ_TARGET_CURR);
         rq_push_dynamic_tris_layered(rv, (size_t)(count * 3), &mat,
                                      envfx_get_model_matrix_gl33(), tex,
                                      G_IM_FMT_RGBA, G_IM_SIZ_16b, 32, 32,
                                      G_TX_CLAMP, G_TX_CLAMP, true, 4);
+        rq_set_target_mask(RQ_TARGET_BOTH);
+    }
+    for (i = 0; i < sBubbleParticleMaxCount && i < 60; i++) {
+        sPrevBubblePositions[i][0] = gEnvFxBuffer[i].xPos;
+        sPrevBubblePositions[i][1] = gEnvFxBuffer[i].yPos;
+        sPrevBubblePositions[i][2] = gEnvFxBuffer[i].zPos;
     }
     gfxStart = (Gfx *)1;
 
