@@ -262,13 +262,19 @@ static bool gfx_sdl_start_frame(void) {
 }
 
 static inline void sync_framerate_with_timer(void) {
+    if (configInterpolation && configWindow.vsync) {
+        frame_time = SDL_GetPerformanceCounter();
+        return;
+    }
+    const double target_fps = configInterpolation ? (FRAMERATE * 2.0) : (double)FRAMERATE;
+    const double target_period = perf_freq / target_fps;
     // calculate how long it took for the frame to render
     const double now = SDL_GetPerformanceCounter();
     const double frame_length = now - frame_time;
 
-    if (frame_length < frame_rate) {
+    if (frame_length < target_period) {
         // Only sleep if we have time to spare
-        const double remain = frame_rate - frame_length;
+        const double remain = target_period - frame_length;
         // Sleep remaining time away
         sys_sleep(remain / perf_freq * 1000000.0);
         // Assume we slept the required amount of time to keep the timer stable
@@ -293,7 +299,7 @@ static void gfx_sdl_swap_buffers_end(void) {
 }
 
 static double gfx_sdl_get_time(void) {
-    return 0.0;
+    return (perf_freq > 0.0) ? ((double)SDL_GetPerformanceCounter() / perf_freq) : 0.0;
 }
 
 

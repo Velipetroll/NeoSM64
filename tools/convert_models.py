@@ -242,8 +242,10 @@ int main(int argc, char **argv) {
         else fprintf(f, "NULL,0u,");
         if (m->index_count > 0) fprintf(f, "(uint32_t *)sIndices_%zu,%uu,", i, m->index_count);
         else fprintf(f, "NULL,0u,");
-        if (m->submesh_count > 0) fprintf(f, "(StaticSubMesh *)sSubmeshes_%zu,%uu},", i, m->submesh_count);
-        else fprintf(f, "NULL,0u},");
+        if (m->submesh_count > 0) fprintf(f, "(StaticSubMesh *)sSubmeshes_%zu,%uu,", i, m->submesh_count);
+        else fprintf(f, "NULL,0u,");
+        fprintf(f, "{%.6ff,%.6ff,%.6ff},%.6ff},",
+                m->bounds_center[0], m->bounds_center[1], m->bounds_center[2], m->bounds_radius);
         write_mat(f, &trailing[i], UINT32_MAX, UINT32_MAX);
         fprintf(f, "},\n");
     }

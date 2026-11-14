@@ -50,7 +50,18 @@
     X(PFNGLBINDVERTEXARRAYPROC, glBindVertexArray) \
     X(PFNGLENABLEVERTEXATTRIBARRAYPROC, glEnableVertexAttribArray) \
     X(PFNGLVERTEXATTRIBPOINTERPROC, glVertexAttribPointer) \
-    X(PFNGLACTIVETEXTUREPROC, glActiveTexture)
+    X(PFNGLACTIVETEXTUREPROC, glActiveTexture) \
+    X(PFNGLGENERATEMIPMAPPROC, glGenerateMipmap) \
+    X(PFNGLGENFRAMEBUFFERSPROC, glGenFramebuffers) \
+    X(PFNGLDELETEFRAMEBUFFERSPROC, glDeleteFramebuffers) \
+    X(PFNGLBINDFRAMEBUFFERPROC, glBindFramebuffer) \
+    X(PFNGLGENRENDERBUFFERSPROC, glGenRenderbuffers) \
+    X(PFNGLDELETERENDERBUFFERSPROC, glDeleteRenderbuffers) \
+    X(PFNGLBINDRENDERBUFFERPROC, glBindRenderbuffer) \
+    X(PFNGLRENDERBUFFERSTORAGEMULTISAMPLEPROC, glRenderbufferStorageMultisample) \
+    X(PFNGLFRAMEBUFFERRENDERBUFFERPROC, glFramebufferRenderbuffer) \
+    X(PFNGLCHECKFRAMEBUFFERSTATUSPROC, glCheckFramebufferStatus) \
+    X(PFNGLBLITFRAMEBUFFERPROC, glBlitFramebuffer)
 
 #define GL33_DEFINE(type, name) type pfn_##name = NULL;
 GL33_PROC_LIST(GL33_DEFINE)
@@ -88,6 +99,24 @@ GL33_PROC_LIST(GL33_DEFINE)
 # undef glActiveTexture
 #endif
 #define glActiveTexture           pfn_glActiveTexture
+#define glGenerateMipmap          pfn_glGenerateMipmap
+#define glGenFramebuffers         pfn_glGenFramebuffers
+#define glDeleteFramebuffers      pfn_glDeleteFramebuffers
+#define glBindFramebuffer         pfn_glBindFramebuffer
+#define glGenRenderbuffers        pfn_glGenRenderbuffers
+#define glDeleteRenderbuffers     pfn_glDeleteRenderbuffers
+#define glBindRenderbuffer        pfn_glBindRenderbuffer
+#define glRenderbufferStorageMultisample pfn_glRenderbufferStorageMultisample
+#define glFramebufferRenderbuffer pfn_glFramebufferRenderbuffer
+#define glCheckFramebufferStatus  pfn_glCheckFramebufferStatus
+#define glBlitFramebuffer         pfn_glBlitFramebuffer
+
+#ifndef GL_TEXTURE_MAX_ANISOTROPY_EXT
+# define GL_TEXTURE_MAX_ANISOTROPY_EXT     0x84FE
+#endif
+#ifndef GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT
+# define GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT 0x84FF
+#endif
 
 #define GL33_MAX_LIGHTS 2
 #define GL33_MAX_VERTICES 68
@@ -464,7 +493,8 @@ struct GPUTexture {
     uint8_t cms;
     uint8_t cmt;
     bool linear_filter;
-    GLenum cur_gl_filter;
+    GLenum cur_gl_min_filter;
+    GLenum cur_gl_mag_filter;
 };
 
 typedef struct {
@@ -499,6 +529,17 @@ static struct {
     uint8_t inherited_light_cols[2][3];
     uint8_t inherited_ambient_col[3];
     uint32_t filter_mode;
+    uint32_t msaa_requested;
+    int msaa_samples;
+    int max_samples;
+    GLuint msaa_fbo;
+    GLuint msaa_color_rbo;
+    GLuint msaa_depth_rbo;
+    uint32_t msaa_width;
+    uint32_t msaa_height;
+    GLint target_fbo;
+    bool has_anisotropy;
+    float max_anisotropy;
     GLuint dyn_vao;
     GLuint dyn_vbo;
 } r_state;
@@ -697,6 +738,54 @@ static void fill_uniform_state(GL33UniformState *ubo, const StaticMaterial *m,
     ubo->tex_size[1][1] = th;
 }
 
+static void destroy_msaa_fbo(void) {
+    if (r_state.msaa_color_rbo) { glDeleteRenderbuffers(1, &r_state.msaa_color_rbo); r_state.msaa_color_rbo = 0; }
+    if (r_state.msaa_depth_rbo) { glDeleteRenderbuffers(1, &r_state.msaa_depth_rbo); r_state.msaa_depth_rbo = 0; }
+    if (r_state.msaa_fbo) { glDeleteFramebuffers(1, &r_state.msaa_fbo); r_state.msaa_fbo = 0; }
+    r_state.msaa_width = 0;
+    r_state.msaa_height = 0;
+    r_state.msaa_samples = 0;
+}
+
+static bool ensure_msaa_fbo(uint32_t width, uint32_t height) {
+    int want_samples = (int)r_state.msaa_requested;
+    if (want_samples > r_state.max_samples) want_samples = r_state.max_samples;
+    if (want_samples <= 1) {
+        if (r_state.msaa_fbo) destroy_msaa_fbo();
+        return false;
+    }
+    if (r_state.msaa_fbo && r_state.msaa_width == width && r_state.msaa_height == height &&
+        r_state.msaa_samples == want_samples) {
+        return true;
+    }
+
+    destroy_msaa_fbo();
+    glGenFramebuffers(1, &r_state.msaa_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, r_state.msaa_fbo);
+
+    glGenRenderbuffers(1, &r_state.msaa_color_rbo);
+    glBindRenderbuffer(GL_RENDERBUFFER, r_state.msaa_color_rbo);
+    glRenderbufferStorageMultisample(GL_RENDERBUFFER, want_samples, GL_RGBA8, (GLsizei)width, (GLsizei)height);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, r_state.msaa_color_rbo);
+
+    glGenRenderbuffers(1, &r_state.msaa_depth_rbo);
+    glBindRenderbuffer(GL_RENDERBUFFER, r_state.msaa_depth_rbo);
+    glRenderbufferStorageMultisample(GL_RENDERBUFFER, want_samples, GL_DEPTH_COMPONENT24, (GLsizei)width, (GLsizei)height);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, r_state.msaa_depth_rbo);
+
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)r_state.target_fbo);
+        destroy_msaa_fbo();
+        r_state.msaa_requested = 0;
+        return false;
+    }
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    r_state.msaa_width = width;
+    r_state.msaa_height = height;
+    r_state.msaa_samples = want_samples;
+    return true;
+}
+
 void r_init(uint32_t width, uint32_t height) {
     if (!pfn_glCreateShader) {
         if (!gl33_load_functions()) {
@@ -715,6 +804,13 @@ void r_init(uint32_t width, uint32_t height) {
     r_state.width = width;
     r_state.height = height ? height : 1;
     r_state.filter_mode = 2; // Original N64 3-point filtering by default
+    r_state.msaa_requested = 4;
+    glGetIntegerv(GL_MAX_SAMPLES, &r_state.max_samples);
+    if (SDL_GL_ExtensionSupported("GL_EXT_texture_filter_anisotropic")) {
+        r_state.has_anisotropy = true;
+        glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &r_state.max_anisotropy);
+        if (r_state.max_anisotropy > 8.0f) r_state.max_anisotropy = 8.0f;
+    }
     r_mat4_identity(r_state.view);
     r_mat4_identity(r_state.proj);
     r_mat4_identity(r_state.vp);
@@ -736,6 +832,7 @@ void r_init(uint32_t width, uint32_t height) {
 }
 
 void r_shutdown(void) {
+    destroy_msaa_fbo();
     gl33_shaders_shutdown();
     if (r_state.dyn_vbo) { glDeleteBuffers(1, &r_state.dyn_vbo); r_state.dyn_vbo = 0; }
     if (r_state.dyn_vao) { glDeleteVertexArrays(1, &r_state.dyn_vao); r_state.dyn_vao = 0; }
@@ -746,6 +843,13 @@ void r_begin_frame(uint32_t width, uint32_t height) {
     r_state.height = height ? height : 1;
     r_state.has_inherited_cc = false;
     r_state.has_inherited_lights = false;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &r_state.target_fbo);
+    if (ensure_msaa_fbo(r_state.width, r_state.height)) {
+        glBindFramebuffer(GL_FRAMEBUFFER, r_state.msaa_fbo);
+        glEnable(GL_MULTISAMPLE);
+    } else {
+        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)r_state.target_fbo);
+    }
     glViewport(0, 0, (GLsizei)r_state.width, (GLsizei)r_state.height);
     glDisable(GL_SCISSOR_TEST);
     glDepthMask(GL_TRUE);
@@ -759,6 +863,15 @@ void r_clear_color(float r, float g, float b, float a) {
 }
 
 void r_end_frame(void) {
+    if (r_state.msaa_fbo && r_state.msaa_samples > 1) {
+        glDisable(GL_SCISSOR_TEST);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, r_state.msaa_fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)r_state.target_fbo);
+        glBlitFramebuffer(0, 0, (GLsizei)r_state.width, (GLsizei)r_state.height,
+                          0, 0, (GLsizei)r_state.width, (GLsizei)r_state.height,
+                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)r_state.target_fbo);
+    }
     glFinish();
 }
 
@@ -797,8 +910,22 @@ void r_set_filter_mode(uint32_t mode) {
     r_state.filter_mode = mode;
 }
 
-static GLenum desired_gl_filter(const GPUTexture *tex) {
+void r_set_msaa(uint32_t samples) {
+    r_state.msaa_requested = samples;
+}
+
+static GLenum desired_gl_mag_filter(const GPUTexture *tex) {
     return (tex && r_state.filter_mode == 1 && tex->linear_filter) ? GL_LINEAR : GL_NEAREST;
+}
+
+static GLenum desired_gl_min_filter(const GPUTexture *tex) {
+    if (!tex || !tex->linear_filter || r_state.filter_mode == 0) {
+        return GL_NEAREST_MIPMAP_NEAREST;
+    }
+    if (r_state.filter_mode == 1) {
+        return GL_LINEAR_MIPMAP_LINEAR;
+    }
+    return GL_NEAREST_MIPMAP_LINEAR;
 }
 
 static void bind_texture_with_filter(GPUTexture *tex) {
@@ -808,11 +935,15 @@ static void bind_texture_with_filter(GPUTexture *tex) {
         return;
     }
     glBindTexture(GL_TEXTURE_2D, tex->gl_tex);
-    GLenum want = desired_gl_filter(tex);
-    if (tex->cur_gl_filter != want) {
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, want);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, want);
-        tex->cur_gl_filter = want;
+    GLenum want_min = desired_gl_min_filter(tex);
+    GLenum want_mag = desired_gl_mag_filter(tex);
+    if (tex->cur_gl_min_filter != want_min) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, want_min);
+        tex->cur_gl_min_filter = want_min;
+    }
+    if (tex->cur_gl_mag_filter != want_mag) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, want_mag);
+        tex->cur_gl_mag_filter = want_mag;
     }
 }
 
@@ -907,10 +1038,16 @@ GPUTexture *r_upload_texture_n64(const void *data, uint8_t fmt, uint8_t siz,
     glGenTextures(1, &tex->gl_tex);
     glBindTexture(GL_TEXTURE_2D, tex->gl_tex);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)width, (GLsizei)height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
-    GLenum filt = desired_gl_filter(tex);
-    tex->cur_gl_filter = filt;
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filt);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filt);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    if (r_state.has_anisotropy) {
+        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, r_state.max_anisotropy);
+    }
+    GLenum min_filt = desired_gl_min_filter(tex);
+    GLenum mag_filt = desired_gl_mag_filter(tex);
+    tex->cur_gl_min_filter = min_filt;
+    tex->cur_gl_mag_filter = mag_filt;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_filt);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag_filt);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap_mode_to_gl(cms));
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap_mode_to_gl(cmt));
 

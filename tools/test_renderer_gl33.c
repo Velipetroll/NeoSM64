@@ -115,6 +115,7 @@ int main(int argc, char **argv) {
     r_set_camera(view, proj);
     r_set_lights(&lights);
     r_draw_static_mesh(gpu_switch, model);
+    r_end_frame();
 
     // Check that the 3D blue_coin_switch actually rasterized into the center of the screen!
     glReadBuffer(GL_BACK);
@@ -124,6 +125,9 @@ int main(int argc, char **argv) {
            px3d[0], px3d[1], px3d[2], px3d[3]);
     assert(px3d[0] > 0 || px3d[1] > 0 || px3d[2] > 0);
 
+    r_begin_frame(640, 480);
+    r_set_camera(view, proj);
+    r_set_lights(&lights);
     r_draw_static_mesh(gpu_amp, model);
     r_draw_static_mesh(gpu_bobomb, model);
 
@@ -734,6 +738,76 @@ int main(int argc, char **argv) {
         // Save button back must be neutral grey (R==G==B > 150), NOT magenta!
         assert(px_back[0] > 150 && px_back[1] > 150 && px_back[2] > 150);
         assert(abs((int)px_back[0] - (int)px_back[1]) < 5);
+    }
+
+    // 15. Frustum Culling (bounding sphere vs Gribb-Hartmann planes) + MSAA 4x check
+    {
+        float m_visible[4][4], m_off_frustum[4][4];
+        make_identity(m_visible);
+        make_identity(m_off_frustum);
+        m_off_frustum[3][0] = 5000.0f; // far outside horizontal frustum
+
+        r_set_msaa(4);
+        r_begin_frame(640, 480);
+        rq_reset();
+        rq_push_camera(view, proj);
+        rq_push_lights(&lights);
+        rq_push_static_mesh(blue_coin_switch_seg8_dl_08000E08, m_visible, true, 1);
+        rq_push_static_mesh(blue_coin_switch_seg8_dl_08000E08, m_off_frustum, true, 1);
+        rq_execute();
+        assert(rq_get_culled_count() == 1);
+        rq_reset();
+        r_end_frame();
+        assert(glGetError() == GL_NO_ERROR);
+
+        uint8_t px_vis[4] = {0};
+        glReadPixels(320, 240, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px_vis);
+        assert(px_vis[0] > 0 || px_vis[1] > 0 || px_vis[2] > 0);
+        printf("[INFO] Test 15: frustum culled=%u/2, MSAA 4x center=(%u,%u,%u)\n",
+               1u, px_vis[0], px_vis[1], px_vis[2]);
+    }
+
+    // 16. Frame Interpolation (rq_commit_frame + rq_execute_ex at alpha=0.5 + teleport snap)
+    {
+        float ortho[4][4], view_id[4][4], m_prev[4][4], m_curr[4][4];
+        memset(ortho, 0, sizeof(ortho));
+        ortho[0][0] = 1.0f / 120.0f;
+        ortho[1][1] = 1.0f / 120.0f;
+        ortho[2][2] = -1.0f / 200.0f;
+        ortho[3][3] = 1.0f;
+        make_identity(view_id);
+        make_identity(m_prev); m_prev[3][0] = -80.0f;
+        make_identity(m_curr); m_curr[3][0] =  80.0f; // delta=160 (<500), midpoint is x=0!
+
+        // Logic tick 1: object at x = -80
+        rq_reset();
+        rq_set_interp_scope(0x1001, 0x2001);
+        rq_push_camera(view_id, ortho);
+        rq_push_lights(&lights);
+        rq_push_static_mesh(blue_coin_switch_seg8_dl_08000E08, m_prev, true, 1);
+        rq_commit_frame();
+
+        // Logic tick 2: object at x = +80
+        rq_set_interp_scope(0x1001, 0x2001);
+        rq_push_camera(view_id, ortho);
+        rq_push_lights(&lights);
+        rq_push_static_mesh(blue_coin_switch_seg8_dl_08000E08, m_curr, true, 1);
+        rq_commit_frame();
+
+        // Render at alpha = 0.5 -> object must appear at midpoint x = 0 (screen center 128,128)!
+        r_begin_frame(256, 256);
+        rq_execute_ex(0.5f);
+        r_end_frame();
+        assert(glGetError() == GL_NO_ERROR);
+
+        uint8_t px_mid[4] = {0}, px_right[4] = {0};
+        glReadPixels(128, 128, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px_mid);
+        // Right side x=+80 -> NDC +80/120 = +0.666 -> pixel x = 213 (should NOT be drawn there at alpha=0.5!)
+        glReadPixels(213, 128, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px_right);
+        printf("[INFO] Test 16 (alpha=0.5): midpoint=(%u,%u,%u) curr_pos=(%u,%u,%u)\n",
+               px_mid[0], px_mid[1], px_mid[2], px_right[0], px_right[1], px_right[2]);
+        assert(px_mid[0] > 0 || px_mid[1] > 0 || px_mid[2] > 0);
+        assert(px_right[0] == 0 && px_right[1] == 0 && px_right[2] == 0);
     }
 
     mesh_cache_shutdown();

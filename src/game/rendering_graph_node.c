@@ -313,6 +313,25 @@ static void geo_process_camera(struct GraphNodeCamera *node) {
         rq_push_camera(id_view, sCurProjMat);
     }
 
+    static Vec3f sPrevCamPos;
+    static Vec3f sPrevCamFocus;
+    static s32 sHasPrevCam = FALSE;
+    if (sHasPrevCam) {
+        f32 dpx = node->pos[0] - sPrevCamPos[0];
+        f32 dpy = node->pos[1] - sPrevCamPos[1];
+        f32 dpz = node->pos[2] - sPrevCamPos[2];
+        f32 dfx = node->focus[0] - sPrevCamFocus[0];
+        f32 dfy = node->focus[1] - sPrevCamFocus[1];
+        f32 dfz = node->focus[2] - sPrevCamFocus[2];
+        if (dpx * dpx + dpy * dpy + dpz * dpz > 500.0f * 500.0f ||
+            dfx * dfx + dfy * dfy + dfz * dfz > 500.0f * 500.0f) {
+            rq_skip_interp_this_tick();
+        }
+    }
+    vec3f_copy(sPrevCamPos, node->pos);
+    vec3f_copy(sPrevCamFocus, node->focus);
+    sHasPrevCam = TRUE;
+
     mtxf_lookat(cameraTransform, node->pos, node->focus, node->roll);
     mtxf_mul(gMatStack[gMatStackIndex + 1], cameraTransform, gMatStack[gMatStackIndex]);
     gMatStackIndex++;
@@ -958,6 +977,9 @@ void geo_process_node_and_siblings(struct GraphNode *firstNode) {
 
     do {
         if (curGraphNode->flags & GRAPH_RENDER_ACTIVE) {
+            uint64_t objScope = (uint64_t)(uintptr_t)gCurGraphNodeObject ^
+                                ((uint64_t)(uintptr_t)gCurGraphNodeHeldObject << 1);
+            rq_set_interp_scope(objScope, (uint64_t)(uintptr_t)curGraphNode);
             if (curGraphNode->flags & GRAPH_RENDER_CHILDREN_FIRST) {
                 geo_try_process_children(curGraphNode);
             } else {
@@ -1070,6 +1092,7 @@ void geo_process_root(struct GraphNodeRoot *node, Vp *b, Vp *c, s32 clearColor) 
         if (node->node.children != NULL) {
             geo_process_node_and_siblings(node->node.children);
         }
+        rq_set_interp_scope(0, 0);
         gCurGraphNodeRoot = NULL;
         if (gShowDebugText) {
             print_text_fmt_int(180, 36, "MEM %d",

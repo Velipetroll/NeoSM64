@@ -267,6 +267,38 @@ static void run_dl(BakerState *st, const Gfx *cmd) {
     st->depth--;
 }
 
+static void compute_mesh_bounds(StaticMesh *mesh) {
+    if (!mesh || mesh->vertex_count == 0 || !mesh->vertices) {
+        if (mesh) {
+            memset(mesh->bounds_center, 0, sizeof(mesh->bounds_center));
+            mesh->bounds_radius = 0.0f;
+        }
+        return;
+    }
+    float bmin[3] = { (float)mesh->vertices[0].pos[0], (float)mesh->vertices[0].pos[1], (float)mesh->vertices[0].pos[2] };
+    float bmax[3] = { bmin[0], bmin[1], bmin[2] };
+    for (uint32_t i = 1; i < mesh->vertex_count; i++) {
+        for (int k = 0; k < 3; k++) {
+            float v = (float)mesh->vertices[i].pos[k];
+            if (v < bmin[k]) bmin[k] = v;
+            if (v > bmax[k]) bmax[k] = v;
+        }
+    }
+    float c[3] = { 0.5f * (bmin[0] + bmax[0]), 0.5f * (bmin[1] + bmax[1]), 0.5f * (bmin[2] + bmax[2]) };
+    float max_r2 = 0.0f;
+    for (uint32_t i = 0; i < mesh->vertex_count; i++) {
+        float dx = (float)mesh->vertices[i].pos[0] - c[0];
+        float dy = (float)mesh->vertices[i].pos[1] - c[1];
+        float dz = (float)mesh->vertices[i].pos[2] - c[2];
+        float r2 = dx * dx + dy * dy + dz * dz;
+        if (r2 > max_r2) max_r2 = r2;
+    }
+    mesh->bounds_center[0] = c[0];
+    mesh->bounds_center[1] = c[1];
+    mesh->bounds_center[2] = c[2];
+    mesh->bounds_radius = sqrtf(max_r2);
+}
+
 bool dl2mesh_bake_ex(const void *root_dl, StaticMesh *out_mesh, StaticMaterial *out_trailing_mat) {
     if (!root_dl || !out_mesh) return false;
     BakerState st;
@@ -291,6 +323,7 @@ bool dl2mesh_bake_ex(const void *root_dl, StaticMesh *out_mesh, StaticMaterial *
     out_mesh->index_count = st.index_count;
     out_mesh->submeshes = st.submeshes;
     out_mesh->submesh_count = st.submesh_count;
+    compute_mesh_bounds(out_mesh);
     if (out_trailing_mat) {
         *out_trailing_mat = st.mat;
     }
@@ -368,6 +401,7 @@ bool dl2mesh_load_file(const char *path, StaticMesh *out_mesh) {
         out_mesh->submeshes = (StaticSubMesh *)malloc(hdr.submesh_count * sizeof(StaticSubMesh));
         fread(out_mesh->submeshes, sizeof(StaticSubMesh), hdr.submesh_count, f);
     }
+    compute_mesh_bounds(out_mesh);
     fclose(f);
     return true;
 }

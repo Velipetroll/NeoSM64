@@ -64,20 +64,20 @@ static bool inited = false;
 void send_display_list(struct SPTask *spTask) {
     if (!inited) return;
     (void)spTask;
-    gfx_render_frame();
+    rq_commit_frame();
 }
 
 #ifdef VERSION_EU
 #define SAMPLES_HIGH 656
 #define SAMPLES_LOW 640
+#define LOGIC_FRAMERATE 25.0
 #else
 #define SAMPLES_HIGH 544
 #define SAMPLES_LOW 528
+#define LOGIC_FRAMERATE 30.0
 #endif
 
-void produce_one_frame(void) {
-    gfx_start_frame();
-
+static void run_one_logic_tick(void) {
     const f32 master_mod = (f32)configMasterVolume / 127.0f;
     set_sequence_player_volume(SEQ_PLAYER_LEVEL, (f32)configMusicVolume / 127.0f * master_mod);
     set_sequence_player_volume(SEQ_PLAYER_SFX, (f32)configSfxVolume / 127.0f * master_mod);
@@ -88,19 +88,64 @@ void produce_one_frame(void) {
 
     int samples_left = audio_api->buffered();
     u32 num_audio_samples = samples_left < audio_api->get_desired_buffered() ? SAMPLES_HIGH : SAMPLES_LOW;
-    //printf("Audio samples: %d %u\n", samples_left, num_audio_samples);
     s16 audio_buffer[SAMPLES_HIGH * 2 * 2];
     for (int i = 0; i < 2; i++) {
-        /*if (audio_cnt-- == 0) {
-            audio_cnt = 2;
-        }
-        u32 num_audio_samples = audio_cnt < 2 ? 528 : 544;*/
         create_next_audio_buffer(audio_buffer + i * (num_audio_samples * 2), num_audio_samples);
     }
-    //printf("Audio samples before submitting: %d\n", audio_api->buffered());
 
     audio_api->play((u8 *)audio_buffer, 2 * num_audio_samples * 4);
+}
 
+void produce_one_frame(void) {
+    static double s_last_time = -1.0;
+    static double s_accum = 0.0;
+    const double logic_dt = 1.0 / LOGIC_FRAMERATE;
+
+    gfx_start_frame();
+
+    if (!configInterpolation) {
+        s_last_time = -1.0;
+        s_accum = 0.0;
+        run_one_logic_tick();
+        gfx_render_frame_ex(1.0f);
+        gfx_end_frame();
+        return;
+    }
+
+    double now = (wm_api && wm_api->get_time) ? wm_api->get_time() : 0.0;
+    if (now <= 0.0) {
+        run_one_logic_tick();
+        gfx_render_frame_ex(1.0f);
+        gfx_end_frame();
+        return;
+    }
+
+    if (s_last_time < 0.0) {
+        s_last_time = now;
+        s_accum = logic_dt;
+    } else {
+        double dt = now - s_last_time;
+        s_last_time = now;
+        if (dt < 0.0) dt = 0.0;
+        if (dt > 0.25) dt = 0.25;
+        s_accum += dt;
+    }
+
+    int ticks = 0;
+    while (s_accum >= logic_dt && ticks < 3) {
+        s_accum -= logic_dt;
+        run_one_logic_tick();
+        ticks++;
+    }
+    if (ticks == 3 && s_accum > logic_dt) {
+        s_accum = logic_dt * 0.5;
+    }
+
+    float alpha = (float)(s_accum / logic_dt);
+    if (alpha < 0.0f) alpha = 0.0f;
+    if (alpha > 1.0f) alpha = 1.0f;
+
+    gfx_render_frame_ex(alpha);
     gfx_end_frame();
 }
 

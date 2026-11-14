@@ -44,6 +44,7 @@ extern struct GfxDimensions gfx_current_dimensions;
 void gfx_init(struct GfxWindowManagerAPI *wapi, void *rapi_unused, const char *window_title);
 void gfx_start_frame(void);
 void gfx_render_frame(void);
+void gfx_render_frame_ex(float alpha);
 void gfx_end_frame(void);
 void gfx_precache_textures(void);
 void gfx_shutdown(void);
@@ -114,6 +115,8 @@ typedef struct {
     uint32_t index_count;
     StaticSubMesh *submeshes;
     uint32_t submesh_count;
+    float bounds_center[3];
+    float bounds_radius;
 } StaticMesh;
 
 typedef struct {
@@ -169,6 +172,7 @@ void r_set_scissor(int x, int y, int w, int h);
 void r_set_scissor_2d(int x, int y, int w, int h);
 float r_get_aspect_ratio(void);
 void r_set_filter_mode(uint32_t mode); /* 0=nearest, 1=linear, 2=three-point N64 */
+void r_set_msaa(uint32_t samples);     /* 0/1=off, 2/4/8=MSAA samples */
 
 GPUTexture *r_upload_texture_n64(const void *data, uint8_t fmt, uint8_t siz,
                                  uint32_t width, uint32_t height,
@@ -268,8 +272,14 @@ void rq_set_clear_color(float r, float g, float b, float a);
 void rq_get_clear_color(float out[4]);
 
 void rq_execute(void);
+void rq_execute_ex(float alpha);
 void rq_execute_2d(void);
+void rq_commit_frame(void);
+void rq_set_interp_scope(uint64_t obj_id, uint64_t node_id);
+void rq_skip_interp_this_tick(void);
 uint32_t rq_get_count(void);
+uint32_t rq_get_culled_count(void);
+void rq_set_frustum_culling(bool enabled);
 
 #ifdef __cplusplus
 }

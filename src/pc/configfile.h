@@ -19,6 +19,8 @@ typedef struct {
 
 extern ConfigWindow configWindow;
 extern unsigned int configFiltering;
+extern unsigned int configMSAA;
+extern bool         configInterpolation;
 extern unsigned int configMasterVolume;
 extern unsigned int configMusicVolume;
 extern unsigned int configSfxVolume;
