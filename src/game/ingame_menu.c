@@ -517,8 +517,8 @@ void print_hud_lut_string(s8 hudLUT, s16 x, s16 y, const u8 *str) {
     s32 strPos = 0;
     void **hudLUT1 = segmented_to_virtual(menu_hud_lut); // Japanese Menu HUD Color font
     void **hudLUT2 = segmented_to_virtual(main_hud_lut); // 0-9 A-Z HUD Color Font
-    u32 curX = x;
-    u32 curY = y;
+    s32 curX = x;
+    s32 curY = y;
 
     u32 xStride; // X separation
 
@@ -663,8 +663,8 @@ void print_menu_generic_string(s16 x, s16 y, const u8 *str) {
 void print_credits_string(s16 x, s16 y, const u8 *str) {
     s32 strPos = 0;
     void **fontLUT = segmented_to_virtual(main_credits_font_lut);
-    u32 curX = x;
-    u32 curY = y;
+    s32 curX = x;
+    s32 curY = y;
 
 
     while (str[strPos] != GLOBAR_CHAR_TERMINATOR) {

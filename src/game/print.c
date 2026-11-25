@@ -15,8 +15,8 @@
  */
 
 struct TextLabel {
-    u32 x;
-    u32 y;
+    s32 x;
+    s32 y;
     s16 length;
     char buffer[50];
 };

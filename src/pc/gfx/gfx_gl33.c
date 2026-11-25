@@ -1081,8 +1081,9 @@ GPUMesh *r_upload_static_mesh(const StaticMesh *mesh) {
                 rv->color_or_normal[2] = (float)sv->cn[2] / 255.0f;
                 rv->color_or_normal[3] = (float)sv->cn[3] / 255.0f;
             }
-            rv->uv[0] = (float)((sv->tc[0] * sm->material.tex_scale_s) >> 16) / 32.0f;
-            rv->uv[1] = (float)((sv->tc[1] * sm->material.tex_scale_t) >> 16) / 32.0f;
+            /* N64 RDP texel centers sit at integers (0..W-1); OpenGL texel centers sit at (i + 0.5). */
+            rv->uv[0] = (float)((sv->tc[0] * sm->material.tex_scale_s) >> 16) / 32.0f + 0.5f;
+            rv->uv[1] = (float)((sv->tc[1] * sm->material.tex_scale_t) >> 16) / 32.0f + 0.5f;
             v_lit[vi] = 1;
         }
     }

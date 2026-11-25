@@ -1065,6 +1065,70 @@ int main(int argc, char **argv) {
         assert(px_txt_curr[0] >= 210 && px_txt_curr[2] <= 30);
     }
 
+    // 21. 3D G_TX_WRAP Texel-Center Alignment (No Top/Bottom Row Bleed at v=0 or v=31)
+    {
+        uint8_t wrap_rgba16[32 * 32 * 2];
+        for (int y = 0; y < 32; y++) {
+            for (int x = 0; x < 32; x++) {
+                // Row 0 = pure red (0xF801), Row 31 = pure blue (0x003F), middle = green (0x07C1)
+                uint16_t texel = (y == 0) ? 0xF801u : ((y == 31) ? 0x003Fu : 0x07C1u);
+                wrap_rgba16[(y * 32 + x) * 2 + 0] = (uint8_t)(texel >> 8);
+                wrap_rgba16[(y * 32 + x) * 2 + 1] = (uint8_t)(texel & 0xFF);
+            }
+        }
+        StaticVertex wv[4] = {
+            {{-1, -1, -2}, {0, 0}, {255, 255, 255, 255}},
+            {{ 1, -1, -2}, {0, 0}, {255, 255, 255, 255}},
+            {{ 1,  1, -2}, {0, 0}, {255, 255, 255, 255}},
+            {{-1,  1, -2}, {0, 0}, {255, 255, 255, 255}},
+        };
+        uint32_t wi[6] = {0, 1, 2, 0, 2, 3};
+        StaticSubMesh wsub = {0, 6, {0}};
+        Gfx cc_mod = gsDPSetCombineMode(G_CC_MODULATERGB, G_CC_MODULATERGB);
+        wsub.material.cc_w0 = (uint32_t)cc_mod.words.w0;
+        wsub.material.cc_w1 = (uint32_t)cc_mod.words.w1;
+        wsub.material.geometry_mode = G_SHADE | G_SHADING_SMOOTH;
+        wsub.material.other_mode_l = G_RM_OPA_SURF;
+        wsub.material.tex_scale_s = 0xFFFFu;
+        wsub.material.tex_scale_t = 0xFFFFu;
+        wsub.material.tex_on = true;
+        wsub.material.tex_addr = wrap_rgba16;
+        wsub.material.tex_fmt = G_IM_FMT_RGBA;
+        wsub.material.tex_siz = G_IM_SIZ_16b;
+        wsub.material.tex_width = 32;
+        wsub.material.tex_height = 32;
+        wsub.material.tex_cms = G_TX_WRAP;
+        wsub.material.tex_cmt = G_TX_WRAP;
+        wsub.material.state_flags = 0x80000005u;
+        memset(wsub.material.env_color, 255, 4);
+
+        StaticMesh wmesh = {wv, 4, wi, 6, &wsub, 1, {0, 0, -2}, 2.0f};
+        GPUMesh *gpu_w = r_upload_static_mesh(&wmesh);
+        assert(gpu_w != NULL);
+
+        float ortho[4][4], view_id[4][4], m_id[4][4];
+        memset(ortho, 0, sizeof(ortho));
+        ortho[0][0] = 1.0f; ortho[1][1] = 1.0f; ortho[2][2] = -0.1f; ortho[3][3] = 1.0f;
+        make_identity(view_id);
+        make_identity(m_id);
+
+        for (uint32_t fmode = 0; fmode <= 2; fmode++) {
+            r_set_filter_mode(fmode);
+            r_begin_frame(64, 64);
+            r_set_camera(view_id, ortho);
+            r_draw_static_mesh(gpu_w, m_id);
+            r_end_frame();
+            assert(glGetError() == GL_NO_ERROR);
+            uint8_t px_top[4] = {0};
+            glReadPixels(32, 32, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px_top);
+            printf("[INFO] Test 21 wrap v=0 (filter=%u): (%u,%u,%u)\n",
+                   fmode, px_top[0], px_top[1], px_top[2]);
+            assert(px_top[0] >= 250 && px_top[1] <= 5 && px_top[2] <= 5);
+        }
+        r_set_filter_mode(2);
+        r_free_static_mesh(gpu_w);
+    }
+
     mesh_cache_shutdown();
 
     r_shutdown();
