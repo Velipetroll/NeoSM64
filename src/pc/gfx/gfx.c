@@ -1380,6 +1380,10 @@ static void rq_execute_frame(const RQFrame *curr, const RQFrame *exec_prev, floa
                 float imodel[4][4];
                 if (do_interp) {
                     const RQCmd *p = find_prev_cmd(prev, c->interp_key, RQ_CMD_DRAW_STATIC_MESH);
+                    if (!p && prev != NULL && c->has_explicit_mid && curr != &s_rq_frames[s_rq_curr_idx]) {
+                        /* Newly spawned object/particle: wait until alpha >= 0.5 so it never freezes at mid. */
+                        break;
+                    }
                     if (p && interp_mat4(imodel, p->data.mesh.model, c->data.mesh.model, alpha)) {
                         model_ptr = imodel;
                     }
