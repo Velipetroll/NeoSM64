@@ -1400,7 +1400,9 @@ void handle_dialog_text_and_pages(s8 colorMode, struct DialogEntry *dialog, s8 l
                             MENU_MTX_NOPUSH, (f32)(gDialogCharWidths[DIALOG_CHAR_SPACE] * (xMatrix - 1)), 0, 0);
                     }
 
+                    rq_set_interp_scope(0xD1A10000ULL | (uint32_t)gDialogID, (uint32_t)strIdx);
                     render_generic_char(strChar);
+                    rq_set_interp_scope(0, 0);
                     create_dl_translation_matrix(MENU_MTX_NOPUSH, (f32)(gDialogCharWidths[strChar]), 0, 0);
                     xMatrix = 1;
                     linePos++;

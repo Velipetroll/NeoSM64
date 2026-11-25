@@ -560,10 +560,11 @@ static uint64_t rq_make_interp_key_t(int t, RQCmdType type, const void *ptr) {
 
 static uint64_t rq_make_interp_key_2d_t(int t, RQ2DCmdType type, const void *ptr) {
     uint64_t h = 0xCBF29CE484222325ULL;
-    h ^= (uint64_t)type;
-    h *= 0x100000001B3ULL;
-    h ^= (uint64_t)(uintptr_t)ptr;
-    h *= 0x100000001B3ULL;
+    uint64_t vals[4] = { s_interp_obj, s_interp_node, (uint64_t)type, (uint64_t)(uintptr_t)ptr };
+    for (int i = 0; i < 4; i++) {
+        h ^= vals[i];
+        h *= 0x100000001B3ULL;
+    }
     if (h == 0) h = 1;
     uint32_t slot = (uint32_t)(h ^ (h >> 17)) & RQ_KEY_HASH_MASK;
     while (s_seq_2d_counts[t][slot] != 0 && s_seq_2d_keys[t][slot] != h) {
