@@ -47,6 +47,129 @@ static void make_perspective(float m[4][4], float fov_rad, float aspect, float z
     m[3][2] = (2.0f * zf * zn) / (zn - zf);
 }
 
+static void bench_push_tick(int tick, const RenderLights *lights,
+                            const uint8_t *tex_rgba16, const uint8_t *tex_ia4) {
+    static const void *k_dls[5] = {
+        blue_coin_switch_seg8_dl_08000E08,
+        bobomb_seg8_dl_08022B58,
+        mario_butt,
+        mario_torso,
+        mario_left_arm,
+    };
+    float b_view[4][4], b_proj[4][4];
+    make_identity(b_view);
+    b_view[3][0] = sinf((float)tick * 0.1f) * 2.0f;
+    b_view[3][1] = -10.0f;
+    b_view[3][2] = -260.0f;
+    make_perspective(b_proj, 0.785398f, 640.0f / 480.0f, 10.0f, 10000.0f);
+
+    rq_push_camera(b_view, b_proj);
+    rq_push_lights(lights);
+    rq_ml_begin();
+
+    for (int i = 0; i < 400; i++) {
+        float m[4][4];
+        make_identity(m);
+        float gx = (float)((i % 20) - 10) * 12.0f;
+        float gy = (float)(((i / 20) % 10) - 5) * 12.0f;
+        float gz = (float)((i / 200) * 20 - 10);
+        if ((i % 10) == 9) {
+            gx = 3500.0f; /* ~10% outside frustum */
+        } else if ((i % 3) == 0) {
+            gx += sinf((float)tick * 0.25f + (float)i) * 4.0f;
+            gy += cosf((float)tick * 0.20f + (float)i) * 3.0f;
+        }
+        m[3][0] = gx;
+        m[3][1] = gy;
+        m[3][2] = gz;
+        rq_set_interp_scope(0x3000ULL + (uint64_t)i, 0x4000ULL + (uint64_t)(i % 5));
+        rq_push_static_mesh(k_dls[i % 5], m, true, (uint8_t)(1 + (i % 4)));
+    }
+
+    static StaticMaterial dmat;
+    static bool dmat_init = false;
+    if (!dmat_init) {
+        memset(&dmat, 0, sizeof(dmat));
+        Gfx cc_mod = gsDPSetCombineMode(G_CC_MODULATERGBA, G_CC_MODULATERGBA);
+        dmat.cc_w0 = (uint32_t)cc_mod.words.w0;
+        dmat.cc_w1 = (uint32_t)cc_mod.words.w1;
+        dmat.geometry_mode = G_ZBUFFER | G_SHADE | G_SHADING_SMOOTH;
+        dmat.other_mode_l = Z_UPD | ALPHA_CVG_SEL;
+        dmat.tex_scale_s = 0xFFFF;
+        dmat.tex_scale_t = 0xFFFF;
+        memset(dmat.env_color, 255, 4);
+        dmat_init = true;
+    }
+
+    float dmodel[4][4];
+    make_identity(dmodel);
+    for (int i = 0; i < 60; i++) {
+        float x0 = (float)((i % 12) - 6) * 14.0f;
+        float y0 = (float)((i / 12) - 2) * 14.0f;
+        if ((i & 1) == 0) {
+            x0 += (float)(tick % 4) * 1.5f;
+        }
+        RenderVertex dv[6] = {
+            {{x0,        y0,        0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, { 0.5f,  0.5f}},
+            {{x0 + 8.0f, y0,        0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {15.5f,  0.5f}},
+            {{x0 + 8.0f, y0 + 8.0f, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {15.5f, 15.5f}},
+            {{x0,        y0,        0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, { 0.5f,  0.5f}},
+            {{x0 + 8.0f, y0 + 8.0f, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {15.5f, 15.5f}},
+            {{x0,        y0 + 8.0f, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, { 0.5f, 15.5f}},
+        };
+        rq_set_interp_scope(0x5000ULL + (uint64_t)i, 1);
+        rq_push_dynamic_tris_layered(dv, 6, &dmat, dmodel, tex_rgba16,
+                                     G_IM_FMT_RGBA, G_IM_SIZ_16b, 16, 16,
+                                     G_TX_CLAMP, G_TX_CLAMP, true, 5);
+    }
+    rq_ml_end();
+
+    static StaticMaterial t2d_mat;
+    static bool t2d_init = false;
+    if (!t2d_init) {
+        memset(&t2d_mat, 0, sizeof(t2d_mat));
+        Gfx cc_fadea = gsDPSetCombineMode(G_CC_FADEA, G_CC_FADEA);
+        t2d_mat.cc_w0 = (uint32_t)cc_fadea.words.w0;
+        t2d_mat.cc_w1 = (uint32_t)cc_fadea.words.w1;
+        t2d_mat.other_mode_l = G_RM_XLU_SURF;
+        memset(t2d_mat.env_color, 255, 4);
+        t2d_init = true;
+    }
+
+    const float qcol[4] = {1.0f, 0.9f, 0.7f, 0.9f};
+    for (int i = 0; i < 60; i++) {
+        float qx = 12.0f + (float)(i % 15) * 18.0f;
+        float qy = 12.0f + (float)(i / 15) * 18.0f;
+        if ((i & 3) == 0) qx += (float)(tick % 3);
+        rq_set_interp_scope(0x6000ULL + (uint64_t)i, 1);
+        rq_push_quad_2d(qx, qy, 12.0f, 12.0f, tex_rgba16, G_IM_FMT_RGBA, G_IM_SIZ_16b, 16, 16, qcol);
+    }
+
+    rq_2d_mtx_identity();
+    for (int i = 0; i < 60; i++) {
+        float gx = 10.0f + (float)(i % 20) * 14.0f;
+        float gy = 180.0f + (float)(i / 20) * 14.0f;
+        if ((i & 3) == 0) gy += (float)(tick % 3);
+        RenderVertex tv[6] = {
+            {{0.0f,  0.0f, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, { 0.0f, 8.0f}},
+            {{8.0f,  0.0f, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, { 0.0f, 0.0f}},
+            {{8.0f, 12.0f, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {15.0f, 0.0f}},
+            {{0.0f,  0.0f, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, { 0.0f, 8.0f}},
+            {{8.0f, 12.0f, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {15.0f, 0.0f}},
+            {{0.0f, 12.0f, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {15.0f, 8.0f}},
+        };
+        rq_2d_mtx_identity();
+        rq_2d_mtx_translate(false, gx, gy, 0.0f);
+        rq_2d_set_env_color(255, 255, 255, 255);
+        rq_set_interp_scope(0x7000ULL + (uint64_t)i, 1);
+        rq_push_dynamic_tris_2d(tv, 6, &t2d_mat, NULL, tex_ia4,
+                                G_IM_FMT_IA, G_IM_SIZ_4b, 16, 8, G_TX_CLAMP, G_TX_CLAMP, false);
+    }
+
+    rq_set_interp_scope(0, 0);
+    rq_commit_frame();
+}
+
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
@@ -1127,6 +1250,50 @@ int main(int argc, char **argv) {
         }
         r_set_filter_mode(2);
         r_free_static_mesh(gpu_w);
+    }
+
+    // 22. Heavy Gameplay Frame-Time Benchmark (400 3D static + 60 3D dyn + 120 2D quads/tris)
+    {
+        static uint8_t bench_rgba16[16 * 16 * 2];
+        static uint8_t bench_ia4[16 * 8 / 2];
+        for (int i = 0; i < 16 * 16; i++) {
+            bench_rgba16[i * 2 + 0] = 0x84;
+            bench_rgba16[i * 2 + 1] = 0x21;
+        }
+        memset(bench_ia4, 0xFF, sizeof(bench_ia4));
+
+        rq_reset();
+        bench_push_tick(0, &lights, bench_rgba16, bench_ia4);
+        bench_push_tick(1, &lights, bench_rgba16, bench_ia4);
+
+        // 2 warmup frames
+        for (int w = 0; w < 2; w++) {
+            float alpha = (w & 1) ? 0.75f : 0.25f;
+            r_begin_frame(640, 480);
+            rq_execute_ex(alpha);
+            rq_execute_2d_ex(alpha);
+            r_end_frame();
+        }
+        assert(glGetError() == GL_NO_ERROR);
+
+        Uint64 t0 = SDL_GetPerformanceCounter();
+        for (int f = 0; f < 30; f++) {
+            if (f > 0 && (f & 1) == 0) {
+                bench_push_tick(2 + (f / 2), &lights, bench_rgba16, bench_ia4);
+            }
+            float alpha = (f & 1) ? 0.75f : 0.25f;
+            r_begin_frame(640, 480);
+            rq_execute_ex(alpha);
+            rq_execute_2d_ex(alpha);
+            r_end_frame();
+        }
+        Uint64 t1 = SDL_GetPerformanceCounter();
+        assert(glGetError() == GL_NO_ERROR);
+
+        double total_us = ((double)(t1 - t0) / (double)SDL_GetPerformanceFrequency()) * 1000000.0;
+        double avg_us = total_us / 30.0;
+        printf("[BENCH] Test 22 heavy frame avg: %.1f us/frame (FPS_equiv=%.1f)\n",
+               avg_us, 1000000.0 / avg_us);
     }
 
     mesh_cache_shutdown();

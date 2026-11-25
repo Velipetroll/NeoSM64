@@ -13,19 +13,23 @@
 
 #ifndef GFX_BAKER_ONLY
 
-#define MESH_CACHE_MAX     1024
-#define MESH_HASH_LEN      2048
+#define MESH_CACHE_MAX     4096
+#define MESH_HASH_LEN      8192
 #define MESH_HASH_MASK     (MESH_HASH_LEN - 1)
 #define PREBAKED_HASH_LEN  8192
 #define PREBAKED_HASH_MASK (PREBAKED_HASH_LEN - 1)
 
+#ifndef GFX_STANDALONE_TEST
 static const PrebakedMeshEntry *s_prebaked_table[PREBAKED_HASH_LEN];
 static bool s_prebaked_initialized = false;
 
 static size_t prebaked_ptr_hash(const void *p) {
-    uintptr_t v = (uintptr_t)p;
-    return ((v >> 4) ^ (v >> 13) ^ (v >> 21)) & PREBAKED_HASH_MASK;
+    uint64_t x = (uint64_t)(uintptr_t)p;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return (size_t)((x ^ (x >> 31)) & PREBAKED_HASH_MASK);
 }
+#endif
 
 #ifdef GFX_STANDALONE_TEST
 static PrebakedMeshEntry s_test_baked_entries[64];
@@ -115,8 +119,10 @@ static struct {
 } tex2d_cache;
 
 static size_t ptr_hash(const void *p) {
-    uintptr_t v = (uintptr_t)p;
-    return ((v >> 4) ^ (v >> 13)) & MESH_HASH_MASK;
+    uint64_t x = (uint64_t)(uintptr_t)p;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return (size_t)((x ^ (x >> 31)) & MESH_HASH_MASK);
 }
 
 void mesh_cache_init(void) {
@@ -183,7 +189,7 @@ static bool sphere_in_frustum(const float center[3], float radius, const float m
     float sy2 = model[1][0] * model[1][0] + model[1][1] * model[1][1] + model[1][2] * model[1][2];
     float sz2 = model[2][0] * model[2][0] + model[2][1] * model[2][1] + model[2][2] * model[2][2];
     float max_s2 = sx2 > sy2 ? (sx2 > sz2 ? sx2 : sz2) : (sy2 > sz2 ? sy2 : sz2);
-    float wr = radius * sqrtf(max_s2);
+    float wr = (fabsf(max_s2 - 1.0f) < 1e-4f) ? radius : (radius * sqrtf(max_s2));
     for (int i = 0; i < 6; i++) {
         float dist = s_frustum[i].a * wx + s_frustum[i].b * wy + s_frustum[i].c * wz + s_frustum[i].d;
         if (dist < -wr) {
@@ -415,14 +421,21 @@ static uint64_t s_interp_node = 0;
 
 #define RQ_KEY_HASH_LEN  8192
 #define RQ_KEY_HASH_MASK (RQ_KEY_HASH_LEN - 1)
+typedef struct {
+    uint16_t gen;
+    uint16_t val;
+} RQHashSlot;
 static uint64_t s_seq_keys[2][RQ_KEY_HASH_LEN];
-static uint16_t s_seq_counts[2][RQ_KEY_HASH_LEN];
+static RQHashSlot s_seq_slots[2][RQ_KEY_HASH_LEN];
 static uint64_t s_seq_2d_keys[2][RQ_KEY_HASH_LEN];
-static uint16_t s_seq_2d_counts[2][RQ_KEY_HASH_LEN];
+static RQHashSlot s_seq_2d_slots[2][RQ_KEY_HASH_LEN];
+static uint16_t s_seq_gen = 1;
 static uint64_t s_prev_keys[2][RQ_KEY_HASH_LEN];
-static uint16_t s_prev_indices[2][RQ_KEY_HASH_LEN];
+static RQHashSlot s_prev_slots[2][RQ_KEY_HASH_LEN];
+static uint16_t s_prev_gen[2] = { 1, 1 };
 static uint64_t s_prev_2d_keys[2][RQ_KEY_HASH_LEN];
-static uint16_t s_prev_2d_indices[2][RQ_KEY_HASH_LEN];
+static RQHashSlot s_prev_2d_slots[2][RQ_KEY_HASH_LEN];
+static uint16_t s_prev_2d_gen[2] = { 1, 1 };
 static const RQFrame *s_last_hashed_3d[2] = { NULL, NULL };
 static const RQFrame *s_last_hashed_2d[2] = { NULL, NULL };
 
@@ -492,8 +505,12 @@ static void rq_reset_build_state(void) {
     s_rq_target_mask = RQ_TARGET_BOTH;
     s_active_mid_mtx = NULL;
     s_active_curr_mtx = NULL;
-    memset(s_seq_counts, 0, sizeof(s_seq_counts));
-    memset(s_seq_2d_counts, 0, sizeof(s_seq_2d_counts));
+    s_seq_gen++;
+    if (s_seq_gen == 0) {
+        memset(s_seq_slots, 0, sizeof(s_seq_slots));
+        memset(s_seq_2d_slots, 0, sizeof(s_seq_2d_slots));
+        s_seq_gen = 1;
+    }
 }
 
 void rq_reset(void) {
@@ -549,13 +566,15 @@ static uint64_t rq_make_interp_key_t(int t, RQCmdType type, const void *ptr) {
     }
     if (h == 0) h = 1;
     uint32_t slot = (uint32_t)(h ^ (h >> 17)) & RQ_KEY_HASH_MASK;
-    while (s_seq_counts[t][slot] != 0 && s_seq_keys[t][slot] != h) {
+    while (s_seq_slots[t][slot].gen == s_seq_gen && s_seq_keys[t][slot] != h) {
         slot = (slot + 1u) & RQ_KEY_HASH_MASK;
     }
-    if (s_seq_counts[t][slot] == 0) {
+    if (s_seq_slots[t][slot].gen != s_seq_gen) {
+        s_seq_slots[t][slot].gen = s_seq_gen;
+        s_seq_slots[t][slot].val = 0;
         s_seq_keys[t][slot] = h;
     }
-    uint16_t occ = s_seq_counts[t][slot]++;
+    uint16_t occ = s_seq_slots[t][slot].val++;
     uint64_t final_key = h ^ ((uint64_t)occ * 0x9E3779B97F4A7C15ULL);
     return final_key ? final_key : 1ULL;
 }
@@ -569,13 +588,15 @@ static uint64_t rq_make_interp_key_2d_t(int t, RQ2DCmdType type, const void *ptr
     }
     if (h == 0) h = 1;
     uint32_t slot = (uint32_t)(h ^ (h >> 17)) & RQ_KEY_HASH_MASK;
-    while (s_seq_2d_counts[t][slot] != 0 && s_seq_2d_keys[t][slot] != h) {
+    while (s_seq_2d_slots[t][slot].gen == s_seq_gen && s_seq_2d_keys[t][slot] != h) {
         slot = (slot + 1u) & RQ_KEY_HASH_MASK;
     }
-    if (s_seq_2d_counts[t][slot] == 0) {
+    if (s_seq_2d_slots[t][slot].gen != s_seq_gen) {
+        s_seq_2d_slots[t][slot].gen = s_seq_gen;
+        s_seq_2d_slots[t][slot].val = 0;
         s_seq_2d_keys[t][slot] = h;
     }
-    uint16_t occ = s_seq_2d_counts[t][slot]++;
+    uint16_t occ = s_seq_2d_slots[t][slot].val++;
     uint64_t final_key = h ^ ((uint64_t)occ * 0x9E3779B97F4A7C15ULL);
     return final_key ? final_key : 1ULL;
 }
@@ -1095,38 +1116,61 @@ void rq_push_dynamic_tris_2d(const RenderVertex *verts, size_t vert_count,
     }
 }
 
-static bool interp_mat4_thresh(float out[4][4], const float a[4][4], const float b[4][4],
-                               float alpha, float max_dist_sq) {
+static inline bool mat4_equal(const float a[4][4], const float b[4][4]) {
+    for (int i = 0; i < 4; i++) {
+        if (a[i][0] != b[i][0] || a[i][1] != b[i][1] ||
+            a[i][2] != b[i][2] || a[i][3] != b[i][3]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Returns: 0 = identical (keep curr), 1 = interpolated into out, 2 = spatial jump (skip) */
+static int interp_mat4_thresh(float out[4][4], const float a[4][4], const float b[4][4],
+                              float alpha, float max_dist_sq) {
+    if (mat4_equal(a, b)) {
+        return 0;
+    }
     float dx = b[3][0] - a[3][0], dy = b[3][1] - a[3][1], dz = b[3][2] - a[3][2];
     if (dx * dx + dy * dy + dz * dz > max_dist_sq) {
-        return false;
+        return 2;
     }
     for (int r = 0; r < 3; r++) {
+        if (a[r][0] == b[r][0] && a[r][1] == b[r][1] && a[r][2] == b[r][2]) {
+            out[r][0] = a[r][0];
+            out[r][1] = a[r][1];
+            out[r][2] = a[r][2];
+            out[r][3] = (a[r][3] == b[r][3]) ? a[r][3] : (a[r][3] + (b[r][3] - a[r][3]) * alpha);
+            continue;
+        }
         float la = sqrtf(a[r][0] * a[r][0] + a[r][1] * a[r][1] + a[r][2] * a[r][2]);
         float lb = sqrtf(b[r][0] * b[r][0] + b[r][1] * b[r][1] + b[r][2] * b[r][2]);
-        if (la < 1e-6f || lb < 1e-6f) return false;
-        float ax = a[r][0] / la, ay = a[r][1] / la, az = a[r][2] / la;
-        float bx = b[r][0] / lb, by = b[r][1] / lb, bz = b[r][2] / lb;
-        if (ax * bx + ay * by + az * bz < -0.2f) return false;
+        if (la < 1e-6f || lb < 1e-6f) return 2;
+        float inv_la = 1.0f / la;
+        float inv_lb = 1.0f / lb;
+        float ax = a[r][0] * inv_la, ay = a[r][1] * inv_la, az = a[r][2] * inv_la;
+        float bx = b[r][0] * inv_lb, by = b[r][1] * inv_lb, bz = b[r][2] * inv_lb;
+        if (ax * bx + ay * by + az * bz < -0.2f) return 2;
         float ix = ax + (bx - ax) * alpha;
         float iy = ay + (by - ay) * alpha;
         float iz = az + (bz - az) * alpha;
         float li = sqrtf(ix * ix + iy * iy + iz * iz);
-        if (li < 1e-6f) return false;
+        if (li < 1e-6f) return 2;
         float s = (la + (lb - la) * alpha) / li;
         out[r][0] = ix * s;
         out[r][1] = iy * s;
         out[r][2] = iz * s;
         out[r][3] = a[r][3] + (b[r][3] - a[r][3]) * alpha;
     }
-    out[3][0] = a[3][0] + (b[3][0] - a[3][0]) * alpha;
-    out[3][1] = a[3][1] + (b[3][1] - a[3][1]) * alpha;
-    out[3][2] = a[3][2] + (b[3][2] - a[3][2]) * alpha;
+    out[3][0] = a[3][0] + dx * alpha;
+    out[3][1] = a[3][1] + dy * alpha;
+    out[3][2] = a[3][2] + dz * alpha;
     out[3][3] = a[3][3] + (b[3][3] - a[3][3]) * alpha;
-    return true;
+    return 1;
 }
 
-static bool interp_mat4(float out[4][4], const float a[4][4], const float b[4][4], float alpha) {
+static int interp_mat4(float out[4][4], const float a[4][4], const float b[4][4], float alpha) {
     return interp_mat4_thresh(out, a, b, alpha, 500.0f * 500.0f);
 }
 
@@ -1144,43 +1188,63 @@ static void rq_exec_dyn_interp(const RQDynTrisData *d, const RQDynTrisData *prev
         d->vert_count <= (sizeof(s_interp_dyn_scratch) / sizeof(s_interp_dyn_scratch[0]))) {
         bool jump = false;
         if (d->has_model) {
-            if (interp_mat4_thresh(imodel, prev_d->model, d->model, alpha, max_mat_dist_sq)) {
+            int mres = interp_mat4_thresh(imodel, prev_d->model, d->model, alpha, max_mat_dist_sq);
+            if (mres == 1) {
                 model_ptr = imodel;
-            } else if (is_2d) {
+            } else if (mres == 2 && is_2d) {
                 jump = true;
-            }
-        }
-        for (uint32_t v = 0; !jump && v < d->vert_count; v++) {
-            float dx = curr_verts[v].pos[0] - prev_verts[v].pos[0];
-            float dy = curr_verts[v].pos[1] - prev_verts[v].pos[1];
-            float dz = curr_verts[v].pos[2] - prev_verts[v].pos[2];
-            if (dx * dx + dy * dy + dz * dz > max_vert_dist_sq) {
-                jump = true;
-                break;
-            }
-            s_interp_dyn_scratch[v] = curr_verts[v];
-            s_interp_dyn_scratch[v].pos[0] = prev_verts[v].pos[0] + dx * alpha;
-            s_interp_dyn_scratch[v].pos[1] = prev_verts[v].pos[1] + dy * alpha;
-            s_interp_dyn_scratch[v].pos[2] = prev_verts[v].pos[2] + dz * alpha;
-            for (int k = 0; k < 4; k++) {
-                s_interp_dyn_scratch[v].color_or_normal[k] =
-                    prev_verts[v].color_or_normal[k] + (curr_verts[v].color_or_normal[k] - prev_verts[v].color_or_normal[k]) * alpha;
-            }
-            for (int k = 0; k < 2; k++) {
-                s_interp_dyn_scratch[v].uv[k] =
-                    prev_verts[v].uv[k] + (curr_verts[v].uv[k] - prev_verts[v].uv[k]) * alpha;
             }
         }
         if (!jump) {
-            verts = s_interp_dyn_scratch;
-            imat = d->mat;
-            for (int k = 0; k < 4; k++) {
-                imat.env_color[k] = (uint8_t)(prev_d->mat.env_color[k] + (d->mat.env_color[k] - prev_d->mat.env_color[k]) * alpha + 0.5f);
-                imat.prim_color[k] = (uint8_t)(prev_d->mat.prim_color[k] + (d->mat.prim_color[k] - prev_d->mat.prim_color[k]) * alpha + 0.5f);
-                imat.fog_color[k] = (uint8_t)(prev_d->mat.fog_color[k] + (d->mat.fog_color[k] - prev_d->mat.fog_color[k]) * alpha + 0.5f);
+            bool any_diff = false;
+            for (uint32_t v = 0; v < d->vert_count; v++) {
+                float dx = curr_verts[v].pos[0] - prev_verts[v].pos[0];
+                float dy = curr_verts[v].pos[1] - prev_verts[v].pos[1];
+                float dz = curr_verts[v].pos[2] - prev_verts[v].pos[2];
+                if (dx * dx + dy * dy + dz * dz > max_vert_dist_sq) {
+                    jump = true;
+                    break;
+                }
+                if (dx != 0.0f || dy != 0.0f || dz != 0.0f ||
+                    curr_verts[v].color_or_normal[0] != prev_verts[v].color_or_normal[0] ||
+                    curr_verts[v].color_or_normal[1] != prev_verts[v].color_or_normal[1] ||
+                    curr_verts[v].color_or_normal[2] != prev_verts[v].color_or_normal[2] ||
+                    curr_verts[v].color_or_normal[3] != prev_verts[v].color_or_normal[3] ||
+                    curr_verts[v].uv[0] != prev_verts[v].uv[0] ||
+                    curr_verts[v].uv[1] != prev_verts[v].uv[1]) {
+                    any_diff = true;
+                }
+                s_interp_dyn_scratch[v] = curr_verts[v];
+                s_interp_dyn_scratch[v].pos[0] = prev_verts[v].pos[0] + dx * alpha;
+                s_interp_dyn_scratch[v].pos[1] = prev_verts[v].pos[1] + dy * alpha;
+                s_interp_dyn_scratch[v].pos[2] = prev_verts[v].pos[2] + dz * alpha;
+                for (int k = 0; k < 4; k++) {
+                    s_interp_dyn_scratch[v].color_or_normal[k] =
+                        prev_verts[v].color_or_normal[k] + (curr_verts[v].color_or_normal[k] - prev_verts[v].color_or_normal[k]) * alpha;
+                }
+                for (int k = 0; k < 2; k++) {
+                    s_interp_dyn_scratch[v].uv[k] =
+                        prev_verts[v].uv[k] + (curr_verts[v].uv[k] - prev_verts[v].uv[k]) * alpha;
+                }
             }
-            mat_ptr = &imat;
+            if (!jump && any_diff) {
+                verts = s_interp_dyn_scratch;
+            }
+        }
+        if (!jump) {
+            if (memcmp(prev_d->mat.env_color, d->mat.env_color, 4) != 0 ||
+                memcmp(prev_d->mat.prim_color, d->mat.prim_color, 4) != 0 ||
+                memcmp(prev_d->mat.fog_color, d->mat.fog_color, 4) != 0) {
+                imat = d->mat;
+                for (int k = 0; k < 4; k++) {
+                    imat.env_color[k] = (uint8_t)(prev_d->mat.env_color[k] + (d->mat.env_color[k] - prev_d->mat.env_color[k]) * alpha + 0.5f);
+                    imat.prim_color[k] = (uint8_t)(prev_d->mat.prim_color[k] + (d->mat.prim_color[k] - prev_d->mat.prim_color[k]) * alpha + 0.5f);
+                    imat.fog_color[k] = (uint8_t)(prev_d->mat.fog_color[k] + (d->mat.fog_color[k] - prev_d->mat.fog_color[k]) * alpha + 0.5f);
+                }
+                mat_ptr = &imat;
+            }
         } else {
+            verts = curr_verts;
             model_ptr = d->has_model ? d->model : NULL;
         }
     }
@@ -1199,17 +1263,22 @@ static int rq_ensure_3d_hash(const RQFrame *prev) {
     if (prev == s_last_hashed_3d[0]) return 0;
     if (prev == s_last_hashed_3d[1]) return 1;
     int h_idx = (prev == &s_rq_frames[s_rq_prev_idx]) ? 1 : 0;
-    memset(s_prev_indices[h_idx], 0xFF, sizeof(s_prev_indices[h_idx]));
+    uint16_t gen = ++s_prev_gen[h_idx];
+    if (gen == 0) {
+        memset(s_prev_slots[h_idx], 0, sizeof(s_prev_slots[h_idx]));
+        gen = s_prev_gen[h_idx] = 1;
+    }
     for (uint32_t i = 0; i < prev->cmd_count; i++) {
         uint64_t k = prev->cmds[i].interp_key;
         if (k == 0) continue;
         uint32_t slot = (uint32_t)(k ^ (k >> 17)) & RQ_KEY_HASH_MASK;
-        while (s_prev_indices[h_idx][slot] != 0xFFFFu && s_prev_keys[h_idx][slot] != k) {
+        while (s_prev_slots[h_idx][slot].gen == gen && s_prev_keys[h_idx][slot] != k) {
             slot = (slot + 1u) & RQ_KEY_HASH_MASK;
         }
-        if (s_prev_indices[h_idx][slot] == 0xFFFFu) {
+        if (s_prev_slots[h_idx][slot].gen != gen) {
+            s_prev_slots[h_idx][slot].gen = gen;
+            s_prev_slots[h_idx][slot].val = (uint16_t)i;
             s_prev_keys[h_idx][slot] = k;
-            s_prev_indices[h_idx][slot] = (uint16_t)i;
         }
     }
     s_last_hashed_3d[h_idx] = prev;
@@ -1221,17 +1290,22 @@ static int rq_ensure_2d_hash(const RQFrame *prev) {
     if (prev == s_last_hashed_2d[0]) return 0;
     if (prev == s_last_hashed_2d[1]) return 1;
     int h_idx = (prev == &s_rq_frames[s_rq_prev_idx]) ? 1 : 0;
-    memset(s_prev_2d_indices[h_idx], 0xFF, sizeof(s_prev_2d_indices[h_idx]));
+    uint16_t gen = ++s_prev_2d_gen[h_idx];
+    if (gen == 0) {
+        memset(s_prev_2d_slots[h_idx], 0, sizeof(s_prev_2d_slots[h_idx]));
+        gen = s_prev_2d_gen[h_idx] = 1;
+    }
     for (uint32_t i = 0; i < prev->cmd_2d_count; i++) {
         uint64_t k = prev->cmds_2d[i].interp_key;
         if (k == 0) continue;
         uint32_t slot = (uint32_t)(k ^ (k >> 17)) & RQ_KEY_HASH_MASK;
-        while (s_prev_2d_indices[h_idx][slot] != 0xFFFFu && s_prev_2d_keys[h_idx][slot] != k) {
+        while (s_prev_2d_slots[h_idx][slot].gen == gen && s_prev_2d_keys[h_idx][slot] != k) {
             slot = (slot + 1u) & RQ_KEY_HASH_MASK;
         }
-        if (s_prev_2d_indices[h_idx][slot] == 0xFFFFu) {
+        if (s_prev_2d_slots[h_idx][slot].gen != gen) {
+            s_prev_2d_slots[h_idx][slot].gen = gen;
+            s_prev_2d_slots[h_idx][slot].val = (uint16_t)i;
             s_prev_2d_keys[h_idx][slot] = k;
-            s_prev_2d_indices[h_idx][slot] = (uint16_t)i;
         }
     }
     s_last_hashed_2d[h_idx] = prev;
@@ -1242,10 +1316,11 @@ static const RQCmd *find_prev_cmd(const RQFrame *prev, uint64_t key, RQCmdType t
     if (!prev || key == 0) return NULL;
     int h_idx = rq_ensure_3d_hash(prev);
     if (h_idx < 0) return NULL;
+    uint16_t gen = s_prev_gen[h_idx];
     uint32_t slot = (uint32_t)(key ^ (key >> 17)) & RQ_KEY_HASH_MASK;
-    while (s_prev_indices[h_idx][slot] != 0xFFFFu) {
+    while (s_prev_slots[h_idx][slot].gen == gen) {
         if (s_prev_keys[h_idx][slot] == key) {
-            const RQCmd *p = &prev->cmds[s_prev_indices[h_idx][slot]];
+            const RQCmd *p = &prev->cmds[s_prev_slots[h_idx][slot].val];
             return (p->type == type) ? p : NULL;
         }
         slot = (slot + 1u) & RQ_KEY_HASH_MASK;
@@ -1257,10 +1332,11 @@ static const RQ2DCmd *find_prev_2d_cmd(const RQFrame *prev, uint64_t key, RQ2DCm
     if (!prev || key == 0) return NULL;
     int h_idx = rq_ensure_2d_hash(prev);
     if (h_idx < 0) return NULL;
+    uint16_t gen = s_prev_2d_gen[h_idx];
     uint32_t slot = (uint32_t)(key ^ (key >> 17)) & RQ_KEY_HASH_MASK;
-    while (s_prev_2d_indices[h_idx][slot] != 0xFFFFu) {
+    while (s_prev_2d_slots[h_idx][slot].gen == gen) {
         if (s_prev_2d_keys[h_idx][slot] == key) {
-            const RQ2DCmd *p = &prev->cmds_2d[s_prev_2d_indices[h_idx][slot]];
+            const RQ2DCmd *p = &prev->cmds_2d[s_prev_2d_slots[h_idx][slot].val];
             return (p->type == type) ? p : NULL;
         }
         slot = (slot + 1u) & RQ_KEY_HASH_MASK;
@@ -1357,15 +1433,17 @@ static void rq_execute_frame(const RQFrame *curr, const RQFrame *exec_prev, floa
                 if (do_interp) {
                     const RQCmd *p = find_prev_cmd(prev, c->interp_key, RQ_CMD_SET_CAMERA);
                     if (p) {
-                        if (interp_mat4(iview, p->data.cam.view, c->data.cam.view, alpha)) {
+                        if (interp_mat4(iview, p->data.cam.view, c->data.cam.view, alpha) == 1) {
                             view_ptr = iview;
                         }
-                        for (int r = 0; r < 4; r++) {
-                            for (int k = 0; k < 4; k++) {
-                                iproj[r][k] = p->data.cam.proj[r][k] + (c->data.cam.proj[r][k] - p->data.cam.proj[r][k]) * alpha;
+                        if (memcmp(p->data.cam.proj, c->data.cam.proj, 64) != 0) {
+                            for (int r = 0; r < 4; r++) {
+                                for (int k = 0; k < 4; k++) {
+                                    iproj[r][k] = p->data.cam.proj[r][k] + (c->data.cam.proj[r][k] - p->data.cam.proj[r][k]) * alpha;
+                                }
                             }
+                            proj_ptr = iproj;
                         }
-                        proj_ptr = iproj;
                     }
                 }
                 r_set_camera(view_ptr, proj_ptr);
@@ -1380,7 +1458,7 @@ static void rq_execute_frame(const RQFrame *curr, const RQFrame *exec_prev, floa
                 float imodel[4][4];
                 if (do_interp) {
                     const RQCmd *p = find_prev_cmd(prev, c->interp_key, RQ_CMD_DRAW_STATIC_MESH);
-                    if (p && interp_mat4(imodel, p->data.mesh.model, c->data.mesh.model, alpha)) {
+                    if (p && interp_mat4(imodel, p->data.mesh.model, c->data.mesh.model, alpha) == 1) {
                         model_ptr = imodel;
                     }
                 }
@@ -1504,7 +1582,7 @@ static void rq_execute_2d_frame(const RQFrame *f, const RQFrame *exec_prev, floa
                 if (do_interp) {
                     const RQ2DCmd *p = find_prev_2d_cmd(prev, c->interp_key, RQ_2D_MESH);
                     if (p && p->data.mesh.dl_ptr == c->data.mesh.dl_ptr) {
-                        if (interp_mat4_thresh(imodel, p->data.mesh.model, c->data.mesh.model, alpha, 48.0f * 48.0f)) {
+                        if (interp_mat4_thresh(imodel, p->data.mesh.model, c->data.mesh.model, alpha, 48.0f * 48.0f) == 1) {
                             model_ptr = imodel;
                         }
                         if (has_env && p->data.mesh.has_env) {

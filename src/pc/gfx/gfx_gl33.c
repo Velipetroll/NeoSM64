@@ -45,6 +45,7 @@
     X(PFNGLBUFFERDATAPROC, glBufferData) \
     X(PFNGLBUFFERSUBDATAPROC, glBufferSubData) \
     X(PFNGLBINDBUFFERBASEPROC, glBindBufferBase) \
+    X(PFNGLBINDBUFFERRANGEPROC, glBindBufferRange) \
     X(PFNGLGENVERTEXARRAYSPROC, glGenVertexArrays) \
     X(PFNGLDELETEVERTEXARRAYSPROC, glDeleteVertexArrays) \
     X(PFNGLBINDVERTEXARRAYPROC, glBindVertexArray) \
@@ -90,6 +91,7 @@ GL33_PROC_LIST(GL33_DEFINE)
 #define glBufferData              pfn_glBufferData
 #define glBufferSubData           pfn_glBufferSubData
 #define glBindBufferBase          pfn_glBindBufferBase
+#define glBindBufferRange         pfn_glBindBufferRange
 #define glGenVertexArrays         pfn_glGenVertexArrays
 #define glDeleteVertexArrays      pfn_glDeleteVertexArrays
 #define glBindVertexArray         pfn_glBindVertexArray
@@ -120,7 +122,7 @@ GL33_PROC_LIST(GL33_DEFINE)
 
 #define GL33_MAX_LIGHTS 2
 #define GL33_MAX_VERTICES 68
-#define GL33_MAX_VBO_VERTS (256 * 3)
+#define GL33_INIT_VBO_VERTS 16384
 
 #define GL33_OPT_ALPHA        (1u << 24)
 #define GL33_OPT_FOG          (1u << 25)
@@ -168,7 +170,10 @@ bool gl33_load_functions(void) {
  * 2. GLSL 330 Core Shader Generator & UBO Manager
  * ============================================================================ */
 
-#define MAX_SHADERS 256
+#define MAX_SHADERS      256
+#define SHADER_HASH_LEN  512
+#define SHADER_HASH_MASK (SHADER_HASH_LEN - 1u)
+#define UBO_RING_SLOTS   4096
 
 typedef struct {
     uint32_t shader_id;
@@ -179,8 +184,19 @@ typedef struct {
 
 static GL33ShaderEntry shader_pool[MAX_SHADERS];
 static size_t shader_pool_count = 0;
+static uint16_t shader_hash[SHADER_HASH_LEN];
+static GL33ShaderEntry *last_shader = NULL;
 static GLuint current_program = 0;
 static GLuint state_ubo = 0;
+static size_t ubo_stride = 0;
+static size_t ubo_cap_bytes = 0;
+static size_t ubo_cursor = 0;
+static GL33UniformState last_ubo;
+static bool has_last_ubo = false;
+
+static inline uint32_t shader_id_hash(uint32_t shader_id) {
+    return ((shader_id * 0x9E3779B1u) >> 23) & SHADER_HASH_MASK;
+}
 
 static const char *cc_rgb_expr(uint8_t code) {
     switch (code) {
@@ -422,26 +438,45 @@ static GL33ShaderEntry *create_shader(uint32_t shader_id) {
         glUniformBlockBinding(prg, block_idx, 0);
     }
 
-    GL33ShaderEntry *entry = &shader_pool[shader_pool_count++];
+    uint16_t idx = (uint16_t)(shader_pool_count++);
+    GL33ShaderEntry *entry = &shader_pool[idx];
     entry->shader_id = shader_id;
     entry->program = prg;
     entry->loc_tex0 = glGetUniformLocation(prg, "u_Tex0");
     entry->loc_tex1 = glGetUniformLocation(prg, "u_Tex1");
 
+    uint32_t slot = shader_id_hash(shader_id);
+    while (shader_hash[slot] != 0xFFFFu) {
+        slot = (slot + 1u) & SHADER_HASH_MASK;
+    }
+    shader_hash[slot] = idx;
+
     glUseProgram(prg);
     if (entry->loc_tex0 >= 0) glUniform1i(entry->loc_tex0, 0);
     if (entry->loc_tex1 >= 0) glUniform1i(entry->loc_tex1, 1);
     current_program = prg;
+    last_shader = entry;
 
     return entry;
 }
 
 void gl33_shaders_init(void) {
     if (state_ubo) return;
+    GLint align = 256;
+    glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &align);
+    if (align < 1) align = 1;
+    ubo_stride = ((sizeof(GL33UniformState) + (size_t)align - 1) / (size_t)align) * (size_t)align;
+    ubo_cap_bytes = UBO_RING_SLOTS * ubo_stride;
+    ubo_cursor = 0;
+    has_last_ubo = false;
+
     glGenBuffers(1, &state_ubo);
     glBindBuffer(GL_UNIFORM_BUFFER, state_ubo);
-    glBufferData(GL_UNIFORM_BUFFER, sizeof(GL33UniformState), NULL, GL_DYNAMIC_DRAW);
-    glBindBufferBase(GL_UNIFORM_BUFFER, 0, state_ubo);
+    glBufferData(GL_UNIFORM_BUFFER, (GLsizeiptr)ubo_cap_bytes, NULL, GL_STREAM_DRAW);
+    glBindBufferRange(GL_UNIFORM_BUFFER, 0, state_ubo, 0, (GLsizeiptr)sizeof(GL33UniformState));
+
+    memset(shader_hash, 0xFF, sizeof(shader_hash));
+    last_shader = NULL;
     current_program = 0;
     shader_pool_count = 0;
 }
@@ -451,31 +486,54 @@ void gl33_shaders_shutdown(void) {
         glDeleteProgram(shader_pool[i].program);
     }
     shader_pool_count = 0;
+    memset(shader_hash, 0xFF, sizeof(shader_hash));
+    last_shader = NULL;
     if (state_ubo) {
         glDeleteBuffers(1, &state_ubo);
         state_ubo = 0;
     }
     current_program = 0;
+    ubo_cursor = 0;
+    has_last_ubo = false;
 }
 
 void gl33_shaders_use(uint32_t shader_id, const GL33UniformState *state, bool linear_filter) {
     (void)linear_filter;
     GL33ShaderEntry *found = NULL;
-    for (size_t i = 0; i < shader_pool_count; i++) {
-        if (shader_pool[i].shader_id == shader_id) {
-            found = &shader_pool[i];
-            break;
+    if (last_shader && last_shader->shader_id == shader_id) {
+        found = last_shader;
+    } else {
+        uint32_t slot = shader_id_hash(shader_id);
+        while (shader_hash[slot] != 0xFFFFu) {
+            GL33ShaderEntry *cand = &shader_pool[shader_hash[slot]];
+            if (cand->shader_id == shader_id) {
+                found = cand;
+                break;
+            }
+            slot = (slot + 1u) & SHADER_HASH_MASK;
         }
     }
     if (!found) {
         found = create_shader(shader_id);
-    } else if (current_program != found->program) {
-        glUseProgram(found->program);
-        current_program = found->program;
+    } else {
+        last_shader = found;
+        if (current_program != found->program) {
+            glUseProgram(found->program);
+            current_program = found->program;
+        }
     }
 
-    glBindBuffer(GL_UNIFORM_BUFFER, state_ubo);
-    glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(GL33UniformState), state);
+    if (!has_last_ubo || memcmp(&last_ubo, state, sizeof(GL33UniformState)) != 0) {
+        if (ubo_cursor + ubo_stride > ubo_cap_bytes) {
+            glBufferData(GL_UNIFORM_BUFFER, (GLsizeiptr)ubo_cap_bytes, NULL, GL_STREAM_DRAW);
+            ubo_cursor = 0;
+        }
+        glBufferSubData(GL_UNIFORM_BUFFER, (GLintptr)ubo_cursor, (GLsizeiptr)sizeof(GL33UniformState), state);
+        glBindBufferRange(GL_UNIFORM_BUFFER, 0, state_ubo, (GLintptr)ubo_cursor, (GLsizeiptr)sizeof(GL33UniformState));
+        ubo_cursor += ubo_stride;
+        last_ubo = *state;
+        has_last_ubo = true;
+    }
 }
 
 /* ============================================================================
@@ -503,6 +561,15 @@ typedef struct {
     uint32_t shader_id;
     StaticMaterial mat;
     GPUTexture *tex;
+    bool has_mat_lights;
+    float light_dirs[GL33_MAX_LIGHTS][4];
+    float light_cols[GL33_MAX_LIGHTS][4];
+    float ambient_col[4];
+    float env_col[4];
+    float prim_col[4];
+    float fog_col[4];
+    float tex_scale[2];
+    float tex_size[2][2];
 } GPUSubMesh;
 
 struct GPUMesh {
@@ -538,10 +605,25 @@ static struct {
     uint32_t msaa_width;
     uint32_t msaa_height;
     GLint target_fbo;
+    GLuint bound_fbo;
+    bool multisample_on;
+    bool state_valid;
+    GLuint bound_vao;
+    GLuint bound_array_buf;
+    GLuint bound_tex0;
+    bool cur_depth_test;
+    bool cur_depth_mask;
+    bool cur_poly_offset;
+    bool cur_blend;
+    uint32_t cur_cull_mode;
+    bool cur_scissor_on;
+    int cur_scissor_rect[4];
     bool has_anisotropy;
     float max_anisotropy;
     GLuint dyn_vao;
     GLuint dyn_vbo;
+    size_t dyn_vbo_cap_bytes;
+    size_t dyn_vbo_cursor;
 } r_state;
 
 static void r_mat4_identity(float m[4][4]) {
@@ -641,70 +723,101 @@ static void apply_material_gl_state(const StaticMaterial *m, bool is_2d) {
     bool z_decal = (m->other_mode_l & ZMODE_DEC) == ZMODE_DEC;
     bool use_alpha = (m->other_mode_l & (G_BL_A_MEM << 18)) == 0 &&
                      ((m->other_mode_l & FORCE_BL) != 0 || !(m->other_mode_l & ALPHA_CVG_SEL));
+    uint32_t cull_mode = is_2d ? 0u : (m->geometry_mode & G_CULL_BOTH);
 
-    if (z_test) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
-    glDepthMask(z_upd ? GL_TRUE : GL_FALSE);
-
-    if (z_decal) {
-        glEnable(GL_POLYGON_OFFSET_FILL);
-        glPolygonOffset(-2.0f, -2.0f);
-    } else {
-        glDisable(GL_POLYGON_OFFSET_FILL);
+    if (!r_state.state_valid) {
+        if (z_test) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+        glDepthMask(z_upd ? GL_TRUE : GL_FALSE);
+        if (z_decal) glEnable(GL_POLYGON_OFFSET_FILL); else glDisable(GL_POLYGON_OFFSET_FILL);
+        if (use_alpha) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+        if (cull_mode) {
+            glEnable(GL_CULL_FACE);
+            glCullFace((cull_mode == G_CULL_FRONT) ? GL_FRONT :
+                       (cull_mode == G_CULL_BACK) ? GL_BACK : GL_FRONT_AND_BACK);
+        } else {
+            glDisable(GL_CULL_FACE);
+        }
+        r_state.cur_depth_test = z_test;
+        r_state.cur_depth_mask = z_upd;
+        r_state.cur_poly_offset = z_decal;
+        r_state.cur_blend = use_alpha;
+        r_state.cur_cull_mode = cull_mode;
+        r_state.state_valid = true;
+        return;
     }
 
-    if (use_alpha) {
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    } else {
-        glDisable(GL_BLEND);
+    if (r_state.cur_depth_test != z_test) {
+        if (z_test) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+        r_state.cur_depth_test = z_test;
     }
-
-    if (!is_2d && (m->geometry_mode & G_CULL_BOTH)) {
-        glEnable(GL_CULL_FACE);
-        if ((m->geometry_mode & G_CULL_BOTH) == G_CULL_FRONT) glCullFace(GL_FRONT);
-        else if ((m->geometry_mode & G_CULL_BOTH) == G_CULL_BACK) glCullFace(GL_BACK);
-        else glCullFace(GL_FRONT_AND_BACK);
-    } else {
-        glDisable(GL_CULL_FACE);
+    if (r_state.cur_depth_mask != z_upd) {
+        glDepthMask(z_upd ? GL_TRUE : GL_FALSE);
+        r_state.cur_depth_mask = z_upd;
+    }
+    if (r_state.cur_poly_offset != z_decal) {
+        if (z_decal) glEnable(GL_POLYGON_OFFSET_FILL); else glDisable(GL_POLYGON_OFFSET_FILL);
+        r_state.cur_poly_offset = z_decal;
+    }
+    if (r_state.cur_blend != use_alpha) {
+        if (use_alpha) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+        r_state.cur_blend = use_alpha;
+    }
+    if (r_state.cur_cull_mode != cull_mode) {
+        if (cull_mode) {
+            if (r_state.cur_cull_mode == 0) glEnable(GL_CULL_FACE);
+            glCullFace((cull_mode == G_CULL_FRONT) ? GL_FRONT :
+                       (cull_mode == G_CULL_BACK) ? GL_BACK : GL_FRONT_AND_BACK);
+        } else {
+            glDisable(GL_CULL_FACE);
+        }
+        r_state.cur_cull_mode = cull_mode;
     }
 }
 
-static void fill_uniform_state(GL33UniformState *ubo, const StaticMaterial *m,
-                               const float model[4][4], GPUTexture *tex, bool is_2d) {
-    if (is_2d || !model) {
-        r_mat4_identity(ubo->mvp);
-        r_mat4_identity(ubo->modelview);
-    } else {
-        r_mat4_mul(ubo->mvp, model, r_state.vp);
-        r_mat4_mul(ubo->modelview, model, r_state.view);
-    }
-
-    bool has_mat_lights = (m->num_lights > 0 &&
+static void precompute_mat_lights(const StaticMaterial *m, bool *out_has,
+                                  float out_dirs[GL33_MAX_LIGHTS][4],
+                                  float out_cols[GL33_MAX_LIGHTS][4],
+                                  float out_amb[4]) {
+    bool has = (m->num_lights > 0 &&
         (m->light_cols[0][0] || m->light_cols[0][1] || m->light_cols[0][2] ||
          m->light_cols[1][0] || m->light_cols[1][1] || m->light_cols[1][2] ||
          m->ambient_col[0]   || m->ambient_col[1]   || m->ambient_col[2]));
-
-    if (has_mat_lights) {
-        for (int i = 0; i < 2; i++) {
-            float dx = (float)m->light_dirs[i][0];
-            float dy = (float)m->light_dirs[i][1];
-            float dz = (float)m->light_dirs[i][2];
-            float len = sqrtf(dx * dx + dy * dy + dz * dz);
-            if (len > 0.0001f) { dx /= len; dy /= len; dz /= len; }
-            ubo->light_dirs[i][0] = dx;
-            ubo->light_dirs[i][1] = dy;
-            ubo->light_dirs[i][2] = dz;
-            ubo->light_dirs[i][3] = 0.0f;
-            ubo->light_cols[i][0] = m->light_cols[i][0] / 255.0f;
-            ubo->light_cols[i][1] = m->light_cols[i][1] / 255.0f;
-            ubo->light_cols[i][2] = m->light_cols[i][2] / 255.0f;
-            ubo->light_cols[i][3] = 1.0f;
+    *out_has = has;
+    if (!has) return;
+    for (int i = 0; i < 2; i++) {
+        float dx = (float)m->light_dirs[i][0];
+        float dy = (float)m->light_dirs[i][1];
+        float dz = (float)m->light_dirs[i][2];
+        float len2 = dx * dx + dy * dy + dz * dz;
+        if (len2 > 1e-8f) {
+            float inv = 1.0f / sqrtf(len2);
+            dx *= inv; dy *= inv; dz *= inv;
         }
-        ubo->ambient_col[0] = m->ambient_col[0] / 255.0f;
-        ubo->ambient_col[1] = m->ambient_col[1] / 255.0f;
-        ubo->ambient_col[2] = m->ambient_col[2] / 255.0f;
-        ubo->ambient_col[3] = 1.0f;
-    } else {
+        out_dirs[i][0] = dx;
+        out_dirs[i][1] = dy;
+        out_dirs[i][2] = dz;
+        out_dirs[i][3] = 0.0f;
+        out_cols[i][0] = m->light_cols[i][0] * (1.0f / 255.0f);
+        out_cols[i][1] = m->light_cols[i][1] * (1.0f / 255.0f);
+        out_cols[i][2] = m->light_cols[i][2] * (1.0f / 255.0f);
+        out_cols[i][3] = 1.0f;
+    }
+    out_amb[0] = m->ambient_col[0] * (1.0f / 255.0f);
+    out_amb[1] = m->ambient_col[1] * (1.0f / 255.0f);
+    out_amb[2] = m->ambient_col[2] * (1.0f / 255.0f);
+    out_amb[3] = 1.0f;
+}
+
+static void fill_uniform_state_mats(GL33UniformState *ubo, const StaticMaterial *m,
+                                    const float mvp[4][4], const float modelview[4][4],
+                                    GPUTexture *tex) {
+    memcpy(ubo->mvp, mvp, sizeof(ubo->mvp));
+    memcpy(ubo->modelview, modelview, sizeof(ubo->modelview));
+
+    bool has_mat_lights = false;
+    precompute_mat_lights(m, &has_mat_lights, ubo->light_dirs, ubo->light_cols, ubo->ambient_col);
+
+    if (!has_mat_lights) {
         for (int i = 0; i < 2; i++) {
             memcpy(ubo->light_dirs[i], r_state.lights.dirs[i], 3 * sizeof(float));
             ubo->light_dirs[i][3] = 0.0f;
@@ -716,9 +829,9 @@ static void fill_uniform_state(GL33UniformState *ubo, const StaticMaterial *m,
     }
 
     for (int i = 0; i < 4; i++) {
-        ubo->env_col[i]  = m->env_color[i]  / 255.0f;
-        ubo->prim_col[i] = m->prim_color[i] / 255.0f;
-        ubo->fog_col[i]  = m->fog_color[i]  / 255.0f;
+        ubo->env_col[i]  = m->env_color[i]  * (1.0f / 255.0f);
+        ubo->prim_col[i] = m->prim_color[i] * (1.0f / 255.0f);
+        ubo->fog_col[i]  = m->fog_color[i]  * (1.0f / 255.0f);
     }
     ubo->fog_params[0] = 0.0f;
     ubo->fog_params[1] = 0.0f;
@@ -726,16 +839,29 @@ static void fill_uniform_state(GL33UniformState *ubo, const StaticMaterial *m,
     float tw = tex ? (float)tex->width  : (m->tex_width  ? (float)m->tex_width  : 1.0f);
     float th = tex ? (float)tex->height : (m->tex_height ? (float)m->tex_height : 1.0f);
     if (m->geometry_mode & G_TEXTURE_GEN) {
-        ubo->tex_scale[0] = m->tex_scale_s / 32.0f;
-        ubo->tex_scale[1] = m->tex_scale_t / 32.0f;
+        ubo->tex_scale[0] = m->tex_scale_s * (1.0f / 32.0f);
+        ubo->tex_scale[1] = m->tex_scale_t * (1.0f / 32.0f);
     } else {
-        ubo->tex_scale[0] = (m->tex_scale_s / 65536.0f) * tw;
-        ubo->tex_scale[1] = (m->tex_scale_t / 65536.0f) * th;
+        ubo->tex_scale[0] = (m->tex_scale_s * (1.0f / 65536.0f)) * tw;
+        ubo->tex_scale[1] = (m->tex_scale_t * (1.0f / 65536.0f)) * th;
     }
     ubo->tex_size[0][0] = tw;
     ubo->tex_size[0][1] = th;
     ubo->tex_size[1][0] = tw;
     ubo->tex_size[1][1] = th;
+}
+
+static void fill_uniform_state(GL33UniformState *ubo, const StaticMaterial *m,
+                               const float model[4][4], GPUTexture *tex, bool is_2d) {
+    float mvp[4][4], mv[4][4];
+    if (is_2d || !model) {
+        r_mat4_identity(mvp);
+        r_mat4_identity(mv);
+    } else {
+        r_mat4_mul(mvp, model, r_state.vp);
+        r_mat4_mul(mv, model, r_state.view);
+    }
+    fill_uniform_state_mats(ubo, m, mvp, mv, tex);
 }
 
 static void destroy_msaa_fbo(void) {
@@ -762,6 +888,7 @@ static bool ensure_msaa_fbo(uint32_t width, uint32_t height) {
     destroy_msaa_fbo();
     glGenFramebuffers(1, &r_state.msaa_fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, r_state.msaa_fbo);
+    r_state.bound_fbo = r_state.msaa_fbo;
 
     glGenRenderbuffers(1, &r_state.msaa_color_rbo);
     glBindRenderbuffer(GL_RENDERBUFFER, r_state.msaa_color_rbo);
@@ -775,6 +902,7 @@ static bool ensure_msaa_fbo(uint32_t width, uint32_t height) {
 
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
         glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)r_state.target_fbo);
+        r_state.bound_fbo = (GLuint)r_state.target_fbo;
         destroy_msaa_fbo();
         r_state.msaa_requested = 0;
         return false;
@@ -815,11 +943,13 @@ void r_init(uint32_t width, uint32_t height) {
     r_mat4_identity(r_state.proj);
     r_mat4_identity(r_state.vp);
 
+    r_state.dyn_vbo_cap_bytes = (size_t)GL33_INIT_VBO_VERTS * sizeof(RenderVertex);
+    r_state.dyn_vbo_cursor = 0;
     glGenVertexArrays(1, &r_state.dyn_vao);
     glBindVertexArray(r_state.dyn_vao);
     glGenBuffers(1, &r_state.dyn_vbo);
     glBindBuffer(GL_ARRAY_BUFFER, r_state.dyn_vbo);
-    glBufferData(GL_ARRAY_BUFFER, GL33_MAX_VBO_VERTS * sizeof(RenderVertex), NULL, GL_STREAM_DRAW);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)r_state.dyn_vbo_cap_bytes, NULL, GL_STREAM_DRAW);
 
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(RenderVertex), (void *)offsetof(RenderVertex, pos));
@@ -827,6 +957,13 @@ void r_init(uint32_t width, uint32_t height) {
     glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(RenderVertex), (void *)offsetof(RenderVertex, color_or_normal));
     glEnableVertexAttribArray(2);
     glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(RenderVertex), (void *)offsetof(RenderVertex, uv));
+    r_state.bound_vao = r_state.dyn_vao;
+    r_state.bound_array_buf = r_state.dyn_vbo;
+
+    glPolygonOffset(-2.0f, -2.0f);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glActiveTexture(GL_TEXTURE0);
+    r_state.state_valid = false;
 
     gl33_shaders_init();
 }
@@ -843,16 +980,39 @@ void r_begin_frame(uint32_t width, uint32_t height) {
     r_state.height = height ? height : 1;
     r_state.has_inherited_cc = false;
     r_state.has_inherited_lights = false;
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &r_state.target_fbo);
-    if (ensure_msaa_fbo(r_state.width, r_state.height)) {
-        glBindFramebuffer(GL_FRAMEBUFFER, r_state.msaa_fbo);
-        glEnable(GL_MULTISAMPLE);
+    r_state.state_valid = false;
+    if (r_state.msaa_requested > 1) {
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &r_state.target_fbo);
+        r_state.bound_fbo = (GLuint)r_state.target_fbo;
     } else {
-        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)r_state.target_fbo);
+        r_state.target_fbo = 0;
+    }
+    if (ensure_msaa_fbo(r_state.width, r_state.height)) {
+        if (r_state.bound_fbo != r_state.msaa_fbo) {
+            glBindFramebuffer(GL_FRAMEBUFFER, r_state.msaa_fbo);
+            r_state.bound_fbo = r_state.msaa_fbo;
+        }
+        if (!r_state.multisample_on) {
+            glEnable(GL_MULTISAMPLE);
+            r_state.multisample_on = true;
+        }
+    } else {
+        if (r_state.bound_fbo != (GLuint)r_state.target_fbo) {
+            glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)r_state.target_fbo);
+            r_state.bound_fbo = (GLuint)r_state.target_fbo;
+        }
+        if (r_state.multisample_on) {
+            glDisable(GL_MULTISAMPLE);
+            r_state.multisample_on = false;
+        }
     }
     glViewport(0, 0, (GLsizei)r_state.width, (GLsizei)r_state.height);
     glDisable(GL_SCISSOR_TEST);
+    r_state.cur_scissor_on = false;
+    r_state.cur_scissor_rect[0] = r_state.cur_scissor_rect[1] = -1;
+    r_state.cur_scissor_rect[2] = r_state.cur_scissor_rect[3] = -1;
     glDepthMask(GL_TRUE);
+    r_state.cur_depth_mask = true;
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 }
@@ -864,15 +1024,18 @@ void r_clear_color(float r, float g, float b, float a) {
 
 void r_end_frame(void) {
     if (r_state.msaa_fbo && r_state.msaa_samples > 1) {
-        glDisable(GL_SCISSOR_TEST);
+        if (r_state.cur_scissor_on) {
+            glDisable(GL_SCISSOR_TEST);
+            r_state.cur_scissor_on = false;
+        }
         glBindFramebuffer(GL_READ_FRAMEBUFFER, r_state.msaa_fbo);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)r_state.target_fbo);
         glBlitFramebuffer(0, 0, (GLsizei)r_state.width, (GLsizei)r_state.height,
                           0, 0, (GLsizei)r_state.width, (GLsizei)r_state.height,
                           GL_COLOR_BUFFER_BIT, GL_NEAREST);
         glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)r_state.target_fbo);
+        r_state.bound_fbo = (GLuint)r_state.target_fbo;
     }
-    glFinish();
 }
 
 void r_set_camera(const float view[4][4], const float proj[4][4]) {
@@ -886,13 +1049,30 @@ void r_set_lights(const RenderLights *lights) {
 }
 
 void r_set_scissor(int x, int y, int w, int h) {
-    glEnable(GL_SCISSOR_TEST);
-    glScissor(x, (int)r_state.height - (y + h), w > 0 ? w : 0, h > 0 ? h : 0);
+    int sx = x;
+    int sy = (int)r_state.height - (y + h);
+    int sw = w > 0 ? w : 0;
+    int sh = h > 0 ? h : 0;
+    if (!r_state.cur_scissor_on) {
+        glEnable(GL_SCISSOR_TEST);
+        r_state.cur_scissor_on = true;
+    }
+    if (r_state.cur_scissor_rect[0] != sx || r_state.cur_scissor_rect[1] != sy ||
+        r_state.cur_scissor_rect[2] != sw || r_state.cur_scissor_rect[3] != sh) {
+        glScissor(sx, sy, sw, sh);
+        r_state.cur_scissor_rect[0] = sx;
+        r_state.cur_scissor_rect[1] = sy;
+        r_state.cur_scissor_rect[2] = sw;
+        r_state.cur_scissor_rect[3] = sh;
+    }
 }
 
 void r_set_scissor_2d(int x, int y, int w, int h) {
     if (w <= 0 || h <= 0) {
-        glDisable(GL_SCISSOR_TEST);
+        if (r_state.cur_scissor_on) {
+            glDisable(GL_SCISSOR_TEST);
+            r_state.cur_scissor_on = false;
+        }
         return;
     }
     int sx = (x * (int)r_state.width) / 320;
@@ -924,12 +1104,12 @@ static GLenum desired_gl_min_filter(const GPUTexture *tex) {
 }
 
 static void bind_texture_with_filter(GPUTexture *tex) {
-    glActiveTexture(GL_TEXTURE0);
-    if (!tex) {
-        glBindTexture(GL_TEXTURE_2D, 0);
-        return;
+    GLuint want_tex = tex ? tex->gl_tex : 0;
+    if (r_state.bound_tex0 != want_tex) {
+        glBindTexture(GL_TEXTURE_2D, want_tex);
+        r_state.bound_tex0 = want_tex;
     }
-    glBindTexture(GL_TEXTURE_2D, tex->gl_tex);
+    if (!tex) return;
     GLenum want_min = desired_gl_min_filter(tex);
     GLenum want_mag = desired_gl_mag_filter(tex);
     if (tex->cur_gl_min_filter != want_min) {
@@ -1032,6 +1212,7 @@ GPUTexture *r_upload_texture_n64(const void *data, uint8_t fmt, uint8_t siz,
 
     glGenTextures(1, &tex->gl_tex);
     glBindTexture(GL_TEXTURE_2D, tex->gl_tex);
+    r_state.bound_tex0 = tex->gl_tex;
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)width, (GLsizei)height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
@@ -1050,7 +1231,10 @@ GPUTexture *r_upload_texture_n64(const void *data, uint8_t fmt, uint8_t siz,
 
 void r_free_texture(GPUTexture *tex) {
     if (!tex) return;
-    if (tex->gl_tex) glDeleteTextures(1, &tex->gl_tex);
+    if (tex->gl_tex) {
+        if (r_state.bound_tex0 == tex->gl_tex) r_state.bound_tex0 = 0;
+        glDeleteTextures(1, &tex->gl_tex);
+    }
     free(tex);
 }
 
@@ -1058,7 +1242,6 @@ GPUMesh *r_upload_static_mesh(const StaticMesh *mesh) {
     if (!mesh || mesh->vertex_count == 0 || mesh->index_count == 0) return NULL;
 
     RenderVertex *verts = (RenderVertex *)calloc(mesh->vertex_count, sizeof(RenderVertex));
-    uint8_t *v_lit = (uint8_t *)calloc(mesh->vertex_count, 1);
 
     for (uint32_t s = 0; s < mesh->submesh_count; s++) {
         const StaticSubMesh *sm = &mesh->submeshes[s];
@@ -1071,30 +1254,30 @@ GPUMesh *r_upload_static_mesh(const StaticMesh *mesh) {
             rv->pos[1] = (float)sv->pos[1];
             rv->pos[2] = (float)sv->pos[2];
             if (lit) {
-                rv->color_or_normal[0] = (float)((int8_t)sv->cn[0]) / 127.0f;
-                rv->color_or_normal[1] = (float)((int8_t)sv->cn[1]) / 127.0f;
-                rv->color_or_normal[2] = (float)((int8_t)sv->cn[2]) / 127.0f;
-                rv->color_or_normal[3] = (float)sv->cn[3] / 255.0f;
+                rv->color_or_normal[0] = (float)((int8_t)sv->cn[0]) * (1.0f / 127.0f);
+                rv->color_or_normal[1] = (float)((int8_t)sv->cn[1]) * (1.0f / 127.0f);
+                rv->color_or_normal[2] = (float)((int8_t)sv->cn[2]) * (1.0f / 127.0f);
+                rv->color_or_normal[3] = (float)sv->cn[3] * (1.0f / 255.0f);
             } else {
-                rv->color_or_normal[0] = (float)sv->cn[0] / 255.0f;
-                rv->color_or_normal[1] = (float)sv->cn[1] / 255.0f;
-                rv->color_or_normal[2] = (float)sv->cn[2] / 255.0f;
-                rv->color_or_normal[3] = (float)sv->cn[3] / 255.0f;
+                rv->color_or_normal[0] = (float)sv->cn[0] * (1.0f / 255.0f);
+                rv->color_or_normal[1] = (float)sv->cn[1] * (1.0f / 255.0f);
+                rv->color_or_normal[2] = (float)sv->cn[2] * (1.0f / 255.0f);
+                rv->color_or_normal[3] = (float)sv->cn[3] * (1.0f / 255.0f);
             }
             /* N64 RDP texel centers sit at integers (0..W-1); OpenGL texel centers sit at (i + 0.5). */
-            rv->uv[0] = (float)((sv->tc[0] * sm->material.tex_scale_s) >> 16) / 32.0f + 0.5f;
-            rv->uv[1] = (float)((sv->tc[1] * sm->material.tex_scale_t) >> 16) / 32.0f + 0.5f;
-            v_lit[vi] = 1;
+            rv->uv[0] = (float)((sv->tc[0] * sm->material.tex_scale_s) >> 16) * (1.0f / 32.0f) + 0.5f;
+            rv->uv[1] = (float)((sv->tc[1] * sm->material.tex_scale_t) >> 16) * (1.0f / 32.0f) + 0.5f;
         }
     }
-    free(v_lit);
 
     GPUMesh *gpu = (GPUMesh *)calloc(1, sizeof(GPUMesh));
     glGenVertexArrays(1, &gpu->vao);
     glBindVertexArray(gpu->vao);
+    r_state.bound_vao = gpu->vao;
 
     glGenBuffers(1, &gpu->vbo);
     glBindBuffer(GL_ARRAY_BUFFER, gpu->vbo);
+    r_state.bound_array_buf = gpu->vbo;
     glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(mesh->vertex_count * sizeof(RenderVertex)), verts, GL_STATIC_DRAW);
 
     glGenBuffers(1, &gpu->ebo);
@@ -1109,6 +1292,7 @@ GPUMesh *r_upload_static_mesh(const StaticMesh *mesh) {
     glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(RenderVertex), (void *)offsetof(RenderVertex, uv));
 
     glBindVertexArray(0);
+    r_state.bound_vao = 0;
     free(verts);
 
     gpu->submesh_count = mesh->submesh_count;
@@ -1126,6 +1310,24 @@ GPUMesh *r_upload_static_mesh(const StaticMesh *mesh) {
                                             src->material.tex_width, src->material.tex_height,
                                             src->material.pal_addr, src->material.tex_cms, src->material.tex_cmt, linear);
         }
+        precompute_mat_lights(&src->material, &dst->has_mat_lights,
+                              dst->light_dirs, dst->light_cols, dst->ambient_col);
+        for (int i = 0; i < 4; i++) {
+            dst->env_col[i]  = src->material.env_color[i]  * (1.0f / 255.0f);
+            dst->prim_col[i] = src->material.prim_color[i] * (1.0f / 255.0f);
+            dst->fog_col[i]  = src->material.fog_color[i]  * (1.0f / 255.0f);
+        }
+        float tw = dst->tex ? (float)dst->tex->width  : (src->material.tex_width  ? (float)src->material.tex_width  : 1.0f);
+        float th = dst->tex ? (float)dst->tex->height : (src->material.tex_height ? (float)src->material.tex_height : 1.0f);
+        if (src->material.geometry_mode & G_TEXTURE_GEN) {
+            dst->tex_scale[0] = src->material.tex_scale_s * (1.0f / 32.0f);
+            dst->tex_scale[1] = src->material.tex_scale_t * (1.0f / 32.0f);
+        } else {
+            dst->tex_scale[0] = (src->material.tex_scale_s * (1.0f / 65536.0f)) * tw;
+            dst->tex_scale[1] = (src->material.tex_scale_t * (1.0f / 65536.0f)) * th;
+        }
+        dst->tex_size[0][0] = tw; dst->tex_size[0][1] = th;
+        dst->tex_size[1][0] = tw; dst->tex_size[1][1] = th;
     }
 
     return gpu;
@@ -1138,8 +1340,14 @@ void r_free_static_mesh(GPUMesh *mesh) {
     }
     free(mesh->submeshes);
     if (mesh->ebo) glDeleteBuffers(1, &mesh->ebo);
-    if (mesh->vbo) glDeleteBuffers(1, &mesh->vbo);
-    if (mesh->vao) glDeleteVertexArrays(1, &mesh->vao);
+    if (mesh->vbo) {
+        if (r_state.bound_array_buf == mesh->vbo) r_state.bound_array_buf = 0;
+        glDeleteBuffers(1, &mesh->vbo);
+    }
+    if (mesh->vao) {
+        if (r_state.bound_vao == mesh->vao) r_state.bound_vao = 0;
+        glDeleteVertexArrays(1, &mesh->vao);
+    }
     free(mesh);
 }
 
@@ -1187,9 +1395,21 @@ static void draw_static_mesh_internal(GPUMesh *mesh, const float model[4][4],
                                       bool is_2d_state, bool z_buffer, uint8_t layer,
                                       uint8_t flags, const float env_override[4]) {
     if (!mesh) return;
-    glBindVertexArray(mesh->vao);
+    if (r_state.bound_vao != mesh->vao) {
+        glBindVertexArray(mesh->vao);
+        r_state.bound_vao = mesh->vao;
+    }
     static const uint32_t k_default_cc_w0 = (0xF6u << 24) | (0xFu << 20) | (31u << 15) | (7u << 12) | (7u << 9);
     static const uint32_t k_default_cc_w1 = (0xFu << 28) | (4u << 15) | (7u << 12) | (4u << 9);
+
+    float mesh_mvp[4][4], mesh_mv[4][4];
+    if (!model) {
+        r_mat4_identity(mesh_mvp);
+        r_mat4_identity(mesh_mv);
+    } else {
+        r_mat4_mul(mesh_mvp, model, r_state.vp);
+        r_mat4_mul(mesh_mv, model, r_state.view);
+    }
 
     for (uint32_t s = 0; s < mesh->submesh_count; s++) {
         const GPUSubMesh *sm = &mesh->submeshes[s];
@@ -1262,11 +1482,56 @@ static void draw_static_mesh_internal(GPUMesh *mesh, const float model[4][4],
         apply_material_gl_state(&mat, is_2d_state);
         bind_texture_with_filter(sm->tex);
         GL33UniformState ubo;
-        fill_uniform_state(&ubo, &mat, model, sm->tex, false);
+        memcpy(ubo.mvp, mesh_mvp, sizeof(ubo.mvp));
+        memcpy(ubo.modelview, mesh_mv, sizeof(ubo.modelview));
+        if (!(mat.state_flags & SM64_MAT_HAS_STATE_FLAGS) || (mat.state_flags & SM64_MAT_HAS_LIGHTS)) {
+            if (sm->has_mat_lights) {
+                memcpy(ubo.light_dirs, sm->light_dirs, sizeof(ubo.light_dirs));
+                memcpy(ubo.light_cols, sm->light_cols, sizeof(ubo.light_cols));
+                memcpy(ubo.ambient_col, sm->ambient_col, sizeof(ubo.ambient_col));
+            } else {
+                for (int i = 0; i < 2; i++) {
+                    memcpy(ubo.light_dirs[i], r_state.lights.dirs[i], 3 * sizeof(float));
+                    ubo.light_dirs[i][3] = 0.0f;
+                    memcpy(ubo.light_cols[i], r_state.lights.cols[i], 3 * sizeof(float));
+                    ubo.light_cols[i][3] = 1.0f;
+                }
+                memcpy(ubo.ambient_col, r_state.lights.ambient, 3 * sizeof(float));
+                ubo.ambient_col[3] = 1.0f;
+            }
+        } else {
+            bool has_l = false;
+            precompute_mat_lights(&mat, &has_l, ubo.light_dirs, ubo.light_cols, ubo.ambient_col);
+            if (!has_l) {
+                for (int i = 0; i < 2; i++) {
+                    memcpy(ubo.light_dirs[i], r_state.lights.dirs[i], 3 * sizeof(float));
+                    ubo.light_dirs[i][3] = 0.0f;
+                    memcpy(ubo.light_cols[i], r_state.lights.cols[i], 3 * sizeof(float));
+                    ubo.light_cols[i][3] = 1.0f;
+                }
+                memcpy(ubo.ambient_col, r_state.lights.ambient, 3 * sizeof(float));
+                ubo.ambient_col[3] = 1.0f;
+            }
+        }
         if (env_override) {
             memcpy(ubo.env_col, env_override, sizeof(ubo.env_col));
+        } else {
+            memcpy(ubo.env_col, sm->env_col, sizeof(ubo.env_col));
         }
-        uint32_t sid = apply_filter_shader_opt(material_to_shader_id(&mat, is_2d_state), sm->tex);
+        memcpy(ubo.prim_col, sm->prim_col, sizeof(ubo.prim_col));
+        memcpy(ubo.fog_col, sm->fog_col, sizeof(ubo.fog_col));
+        ubo.fog_params[0] = 0.0f;
+        ubo.fog_params[1] = 0.0f;
+        memcpy(ubo.tex_scale, sm->tex_scale, sizeof(ubo.tex_scale));
+        memcpy(ubo.tex_size, sm->tex_size, sizeof(ubo.tex_size));
+        uint32_t sid = (!is_2d_state &&
+                        mat.cc_w0 == sm->mat.cc_w0 &&
+                        mat.cc_w1 == sm->mat.cc_w1 &&
+                        mat.geometry_mode == sm->mat.geometry_mode &&
+                        mat.other_mode_l == sm->mat.other_mode_l)
+                       ? sm->shader_id
+                       : material_to_shader_id(&mat, is_2d_state);
+        sid = apply_filter_shader_opt(sid, sm->tex);
         bool linear = sm->tex ? sm->tex->linear_filter : true;
         gl33_shaders_use(sid, &ubo, linear);
         glDrawElements(GL_TRIANGLES, (GLsizei)sm->index_count, GL_UNSIGNED_INT,
@@ -1288,6 +1553,34 @@ void r_draw_static_mesh_2d(GPUMesh *mesh, const float model[4][4], const float e
     draw_static_mesh_internal(mesh, model, true, false, 0, 0, env_override);
 }
 
+static void draw_dyn_vertices(const RenderVertex *verts, size_t vert_count) {
+    size_t need_bytes = vert_count * sizeof(RenderVertex);
+    if (r_state.bound_vao != r_state.dyn_vao) {
+        glBindVertexArray(r_state.dyn_vao);
+        r_state.bound_vao = r_state.dyn_vao;
+    }
+    if (r_state.bound_array_buf != r_state.dyn_vbo) {
+        glBindBuffer(GL_ARRAY_BUFFER, r_state.dyn_vbo);
+        r_state.bound_array_buf = r_state.dyn_vbo;
+    }
+    if (need_bytes > r_state.dyn_vbo_cap_bytes) {
+        size_t new_cap = r_state.dyn_vbo_cap_bytes ? r_state.dyn_vbo_cap_bytes : sizeof(RenderVertex);
+        while (new_cap < need_bytes) {
+            new_cap *= 2;
+        }
+        r_state.dyn_vbo_cap_bytes = new_cap;
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)r_state.dyn_vbo_cap_bytes, NULL, GL_STREAM_DRAW);
+        r_state.dyn_vbo_cursor = 0;
+    } else if (r_state.dyn_vbo_cursor + need_bytes > r_state.dyn_vbo_cap_bytes) {
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)r_state.dyn_vbo_cap_bytes, NULL, GL_STREAM_DRAW);
+        r_state.dyn_vbo_cursor = 0;
+    }
+    glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)r_state.dyn_vbo_cursor, (GLsizeiptr)need_bytes, verts);
+    GLint first_vert = (GLint)(r_state.dyn_vbo_cursor / sizeof(RenderVertex));
+    glDrawArrays(GL_TRIANGLES, first_vert, (GLsizei)vert_count);
+    r_state.dyn_vbo_cursor += need_bytes;
+}
+
 void r_draw_dynamic_tris_tex(const RenderVertex *verts, size_t vert_count,
                              const StaticMaterial *mat, GPUTexture *tex,
                              const float model[4][4], bool is_2d) {
@@ -1304,10 +1597,7 @@ void r_draw_dynamic_tris_tex(const RenderVertex *verts, size_t vert_count,
     bool linear = tex ? tex->linear_filter : true;
     gl33_shaders_use(shader_id, &ubo, linear);
 
-    glBindVertexArray(r_state.dyn_vao);
-    glBindBuffer(GL_ARRAY_BUFFER, r_state.dyn_vbo);
-    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(vert_count * sizeof(RenderVertex)), verts, GL_STREAM_DRAW);
-    glDrawArrays(GL_TRIANGLES, 0, (GLsizei)vert_count);
+    draw_dyn_vertices(verts, vert_count);
 }
 
 void r_draw_dynamic_tris(const RenderVertex *verts, size_t vert_count,
@@ -1333,32 +1623,43 @@ void r_draw_quad_2d(float x, float y, float w, float h,
         {{x1, y0, 0.0f}, {color[0], color[1], color[2], color[3]}, {u1, v0}},
     };
 
-    StaticMaterial mat;
-    memset(&mat, 0, sizeof(mat));
-    mat.other_mode_l = FORCE_BL;
+    static StaticMaterial quad_mat;
+    static GL33UniformState quad_ubo;
+    static bool quad_init = false;
+    if (!quad_init) {
+        memset(&quad_mat, 0, sizeof(quad_mat));
+        quad_mat.other_mode_l = FORCE_BL;
+        memset(&quad_ubo, 0, sizeof(quad_ubo));
+        r_mat4_identity(quad_ubo.mvp);
+        r_mat4_identity(quad_ubo.modelview);
+        for (int i = 0; i < 2; i++) {
+            quad_ubo.light_cols[i][3] = 1.0f;
+        }
+        quad_ubo.ambient_col[3] = 1.0f;
+        quad_init = true;
+    }
+
     uint32_t shader_id = GL33_OPT_ALPHA;
+    float tw = 1.0f, th = 1.0f;
     if (tex) {
         // TEXEL0 * SHADE
         shader_id |= (GL33_CC_TEXEL0 << 0) | (GL33_CC_0 << 3) | (GL33_CC_SHADE << 6) | (GL33_CC_0 << 9);
         shader_id |= (GL33_CC_TEXEL0 << 12) | (GL33_CC_0 << 15) | (GL33_CC_SHADE << 18) | (GL33_CC_0 << 21);
         shader_id = apply_filter_shader_opt(shader_id, tex);
+        tw = (float)tex->width;
+        th = (float)tex->height;
     } else {
         // SHADE only
         shader_id |= (GL33_CC_SHADE << 9) | (GL33_CC_SHADE << 21);
     }
     bind_texture_with_filter(tex);
+    apply_material_gl_state(&quad_mat, true);
 
-    apply_material_gl_state(&mat, true);
-    GL33UniformState ubo;
-    float id_mat[4][4];
-    r_mat4_identity(id_mat);
-    fill_uniform_state(&ubo, &mat, id_mat, tex, true);
-    gl33_shaders_use(shader_id, &ubo, tex ? tex->linear_filter : false);
+    quad_ubo.tex_size[0][0] = tw; quad_ubo.tex_size[0][1] = th;
+    quad_ubo.tex_size[1][0] = tw; quad_ubo.tex_size[1][1] = th;
+    gl33_shaders_use(shader_id, &quad_ubo, tex ? tex->linear_filter : false);
 
-    glBindVertexArray(r_state.dyn_vao);
-    glBindBuffer(GL_ARRAY_BUFFER, r_state.dyn_vbo);
-    glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STREAM_DRAW);
-    glDrawArrays(GL_TRIANGLES, 0, 6);
+    draw_dyn_vertices(quad, 6);
 }
 
 #endif // RAPI_GL33

@@ -6,6 +6,13 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <unistd.h>
+#ifdef _WIN32
+# ifndef WIN32_LEAN_AND_MEAN
+#  define WIN32_LEAN_AND_MEAN
+# endif
+# include <windows.h>
+# include <mmsystem.h>
+#endif
 
 #include "gfx.h"
 #include "../pc_main.h"
@@ -24,6 +31,8 @@
 static SDL_Window *wnd;
 static SDL_GLContext ctx = NULL;
 static int inverted_scancode_table[512];
+static uint32_t cached_drawable_w = 0;
+static uint32_t cached_drawable_h = 0;
 
 static kb_callback_t kb_key_down = NULL;
 static kb_callback_t kb_key_up = NULL;
@@ -37,6 +46,8 @@ static double frame_rate = 0.0; // set in init()
 static double frame_time = 0.0; // updated in start_frame()
 // GetPerformanceFrequency
 static double perf_freq = 0.0;
+static uint64_t perf_freq_u64 = 0;
+static uint64_t frame_time_u64 = 0;
 
 const SDL_Scancode windows_scancode_table[] = {
   /*  0                        1                            2                         3                            4                     5                            6                            7  */
@@ -105,6 +116,19 @@ static void gfx_sdl_set_fullscreen(void) {
     }
 }
 
+static void gfx_sdl_refresh_dimensions(void) {
+    if (!wnd) return;
+    int w = 0, h = 0;
+    SDL_GL_GetDrawableSize(wnd, &w, &h);
+    if (w <= 0 || h <= 0) {
+        SDL_GetWindowSize(wnd, &w, &h);
+    }
+    if (w > 0 && h > 0) {
+        cached_drawable_w = (uint32_t)w;
+        cached_drawable_h = (uint32_t)h;
+    }
+}
+
 static void gfx_sdl_reset_dimension_and_pos(void) {
     if (configWindow.exiting_fullscreen)
         configWindow.exiting_fullscreen = false;
@@ -126,9 +150,13 @@ static void gfx_sdl_reset_dimension_and_pos(void) {
     SDL_SetWindowPosition(wnd, xpos, ypos);
     // in case vsync changed
     SDL_GL_SetSwapInterval(configWindow.vsync);
+    gfx_sdl_refresh_dimensions();
 }
 
 static void gfx_sdl_init(const char *window_title) {
+#ifdef _WIN32
+    timeBeginPeriod(1);
+#endif
     SDL_Init(SDL_INIT_VIDEO);
 
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
@@ -150,11 +178,14 @@ static void gfx_sdl_init(const char *window_title) {
     SDL_GL_SetSwapInterval(configWindow.vsync);
 
     gfx_sdl_set_fullscreen();
+    gfx_sdl_refresh_dimensions();
 
-    perf_freq = SDL_GetPerformanceFrequency();
+    perf_freq_u64 = SDL_GetPerformanceFrequency();
+    perf_freq = (double)perf_freq_u64;
 
     frame_rate = perf_freq / FRAMERATE;
-    frame_time = SDL_GetPerformanceCounter();
+    frame_time_u64 = SDL_GetPerformanceCounter();
+    frame_time = (double)frame_time_u64;
 
     for (size_t i = 0; i < sizeof(windows_scancode_table) / sizeof(SDL_Scancode); i++) {
         inverted_scancode_table[windows_scancode_table[i]] = i;
@@ -175,13 +206,11 @@ static void gfx_sdl_main_loop(void (*run_one_game_iter)(void)) {
 }
 
 static void gfx_sdl_get_dimensions(uint32_t *width, uint32_t *height) {
-    int w = 0, h = 0;
-    SDL_GL_GetDrawableSize(wnd, &w, &h);
-    if (w <= 0 || h <= 0) {
-        SDL_GetWindowSize(wnd, &w, &h);
+    if (cached_drawable_w == 0 || cached_drawable_h == 0) {
+        gfx_sdl_refresh_dimensions();
     }
-    if (width) *width = (uint32_t)w;
-    if (height) *height = (uint32_t)h;
+    if (width) *width = cached_drawable_w;
+    if (height) *height = cached_drawable_h;
 }
 
 static int translate_scancode(int scancode) {
@@ -223,18 +252,17 @@ static void gfx_sdl_handle_events(void) {
                 break;
 #endif
             case SDL_WINDOWEVENT: // TODO: Check if this makes sense to be included in the Web build
-                if (!IS_FULLSCREEN()) {
-                    switch (event.window.event) {
-                        case SDL_WINDOWEVENT_MOVED:
-                            if (!configWindow.exiting_fullscreen) {
-                                if (event.window.data1 >= 0) configWindow.x = event.window.data1;
-                                if (event.window.data2 >= 0) configWindow.y = event.window.data2;
-                            }
-                            break;
-                        case SDL_WINDOWEVENT_SIZE_CHANGED:
-                            configWindow.w = event.window.data1;
-                            configWindow.h = event.window.data2;
-                            break;
+                if (event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
+                    event.window.event == SDL_WINDOWEVENT_RESIZED) {
+                    if (!IS_FULLSCREEN()) {
+                        configWindow.w = event.window.data1;
+                        configWindow.h = event.window.data2;
+                    }
+                    gfx_sdl_refresh_dimensions();
+                } else if (!IS_FULLSCREEN() && event.window.event == SDL_WINDOWEVENT_MOVED) {
+                    if (!configWindow.exiting_fullscreen) {
+                        if (event.window.data1 >= 0) configWindow.x = event.window.data1;
+                        if (event.window.data2 >= 0) configWindow.y = event.window.data2;
                     }
                 }
                 break;
@@ -247,6 +275,7 @@ static void gfx_sdl_handle_events(void) {
     if (configWindow.settings_changed) {
         gfx_sdl_set_fullscreen();
         gfx_sdl_reset_dimension_and_pos();
+        gfx_sdl_refresh_dimensions();
         configWindow.settings_changed = false;
     }
 }
@@ -262,31 +291,42 @@ static bool gfx_sdl_start_frame(void) {
 }
 
 static inline void sync_framerate_with_timer(void) {
-    static const double interp_fps_table[] = { 60.0, 60.0, 75.0, 90.0, 120.0, 144.0, 240.0 };
+    static const uint32_t interp_fps_table[] = { 60, 60, 75, 90, 120, 144, 240 };
     if (configInterpolation) {
         if ((configInterpFps == 0 && configWindow.vsync) || configInterpFps >= 7) {
-            frame_time = SDL_GetPerformanceCounter();
+            frame_time_u64 = SDL_GetPerformanceCounter();
             return;
         }
     }
-    const double target_fps = configInterpolation
+    const uint32_t target_fps = configInterpolation
         ? interp_fps_table[(configInterpFps < 7) ? configInterpFps : 1]
-        : (double)FRAMERATE;
-    const double target_period = perf_freq / target_fps;
-    // calculate how long it took for the frame to render
-    const double now = SDL_GetPerformanceCounter();
-    const double frame_length = now - frame_time;
+        : (uint32_t)FRAMERATE;
+    const uint64_t target_period = perf_freq_u64 / target_fps;
+    const uint64_t target_tick = frame_time_u64 + target_period;
+    const uint64_t spin_margin_ticks = (perf_freq_u64 * 2000ULL) / 1000000ULL;
 
-    if (frame_length < target_period) {
-        // Only sleep if we have time to spare
-        const double remain = target_period - frame_length;
-        // Sleep remaining time away
-        sys_sleep(remain / perf_freq * 1000000.0);
-        // Assume we slept the required amount of time to keep the timer stable
-        frame_time = now + remain;
+    uint64_t now = SDL_GetPerformanceCounter();
+    if (now < target_tick) {
+        uint64_t remain = target_tick - now;
+        if (remain > spin_margin_ticks) {
+            uint64_t sleep_us = ((remain - spin_margin_ticks) * 1000000ULL) / perf_freq_u64;
+            if (sleep_us >= 1000ULL) {
+                sys_sleep(sleep_us);
+            }
+            now = SDL_GetPerformanceCounter();
+        }
+        while (now < target_tick) {
+            now = SDL_GetPerformanceCounter();
+        }
+        frame_time_u64 = target_tick;
     } else {
-        frame_time = now;
+        if (now - target_tick > target_period * 2ULL) {
+            frame_time_u64 = now;
+        } else {
+            frame_time_u64 = target_tick;
+        }
     }
+    frame_time = (double)frame_time_u64;
 }
 
 static void gfx_sdl_swap_buffers_begin(void) {
@@ -309,6 +349,9 @@ static double gfx_sdl_get_time(void) {
 
 
 static void gfx_sdl_shutdown(void) {
+#ifdef _WIN32
+    timeEndPeriod(1);
+#endif
     if (SDL_WasInit(0)) {
         if (ctx) { SDL_GL_DeleteContext(ctx); ctx = NULL; }
         if (wnd) { SDL_DestroyWindow(wnd); wnd = NULL; }
