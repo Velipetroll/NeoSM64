@@ -125,8 +125,9 @@ typedef struct {
     StaticMaterial trailing_mat;
 } PrebakedMeshEntry;
 
-extern const PrebakedMeshEntry gPrebakedMeshes[];
+extern PrebakedMeshEntry gPrebakedMeshes[];
 extern const uint32_t gPrebakedMeshCount;
+void gfx_fixup_prebaked_meshes(void);
 
 const PrebakedMeshEntry *gfx_lookup_prebaked_mesh(const void *dl_ptr);
 

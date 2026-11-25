@@ -5,10 +5,12 @@ import subprocess
 import sys
 
 GFX_DECL_RE = re.compile(r'\bGfx\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[')
+PAINTING_DECL_RE = re.compile(r'\bstruct\s+Painting\s+([A-Za-z_][A-Za-z0-9_]*)\s*=')
 
 
-def scan_gfx_symbol_names(roots):
-    names = set()
+def scan_symbol_names(roots):
+    gfx_names = set()
+    painting_names = set()
     for root in roots:
         if not os.path.exists(root):
             continue
@@ -20,10 +22,12 @@ def scan_gfx_symbol_names(roots):
                         with open(path, 'r', encoding='utf-8', errors='ignore') as f:
                             content = f.read()
                         for m in GFX_DECL_RE.finditer(content):
-                            names.add(m.group(1))
+                            gfx_names.add(m.group(1))
+                        for m in PAINTING_DECL_RE.finditer(content):
+                            painting_names.add(m.group(1))
                     except OSError:
                         pass
-    return names
+    return gfx_names, painting_names
 
 
 def get_defined_global_symbols(nm_cmd, obj_files):
@@ -57,18 +61,24 @@ DRIVER_TEMPLATE = r'''#include <stdio.h>
 #endif
 #include <PR/gbi.h>
 #include "src/pc/gfx/gfx.h"
+#include "src/game/paintings.h"
 
 __EXTERN_DECLS__
 
 typedef struct {
     const char *name;
     const void *ptr;
+    bool is_painting;
 } SymEntry;
 
-static const SymEntry kSymbols[] = {
+static SymEntry kSymbols[] = {
 __SYM_TABLE__
 };
 static const size_t kNumSymbols = sizeof(kSymbols) / sizeof(kSymbols[0]);
+
+static void init_painting_symbols(void) {
+__PAINTING_INIT__
+}
 
 typedef struct {
     const void *addr;
@@ -149,6 +159,7 @@ static void write_mat(FILE *f, const StaticMaterial *m, uint32_t tex_id, uint32_
 int main(int argc, char **argv) {
     if (argc < 2) return 1;
     const char *out_path = argv[1];
+    init_painting_symbols();
 
     StaticMesh *meshes = (StaticMesh *)calloc(kNumSymbols, sizeof(StaticMesh));
     StaticMaterial *trailing = (StaticMaterial *)calloc(kNumSymbols, sizeof(StaticMaterial));
@@ -184,10 +195,15 @@ int main(int argc, char **argv) {
     }
 
     fprintf(f, "/* Auto-generated at compile time by tools/convert_models.py - DO NOT EDIT */\n");
-    fprintf(f, "#include \"src/pc/gfx/gfx.h\"\n\n");
+    fprintf(f, "#include \"src/pc/gfx/gfx.h\"\n");
+    fprintf(f, "#include \"src/game/paintings.h\"\n\n");
 
     for (size_t i = 0; i < kNumSymbols; i++) {
-        fprintf(f, "extern const uint8_t %s[];\n", kSymbols[i].name);
+        if (kSymbols[i].is_painting) {
+            fprintf(f, "extern struct Painting %s;\n", kSymbols[i].name);
+        } else {
+            fprintf(f, "extern const uint8_t %s[];\n", kSymbols[i].name);
+        }
     }
     fprintf(f, "\n");
 
@@ -234,10 +250,14 @@ int main(int argc, char **argv) {
         }
     }
 
-    fprintf(f, "\nconst PrebakedMeshEntry gPrebakedMeshes[%zu] = {\n", kNumSymbols);
+    fprintf(f, "\nPrebakedMeshEntry gPrebakedMeshes[%zu] = {\n", kNumSymbols);
     for (size_t i = 0; i < kNumSymbols; i++) {
         const StaticMesh *m = &meshes[i];
-        fprintf(f, "{(const void *)%s,{", kSymbols[i].name);
+        if (kSymbols[i].is_painting) {
+            fprintf(f, "{NULL,{");
+        } else {
+            fprintf(f, "{(const void *)%s,{", kSymbols[i].name);
+        }
         if (m->vertex_count > 0) fprintf(f, "(StaticVertex *)sVerts_%zu,%uu,", i, m->vertex_count);
         else fprintf(f, "NULL,0u,");
         if (m->index_count > 0) fprintf(f, "(uint32_t *)sIndices_%zu,%uu,", i, m->index_count);
@@ -251,6 +271,14 @@ int main(int argc, char **argv) {
     }
     fprintf(f, "};\n");
     fprintf(f, "const uint32_t gPrebakedMeshCount = %zuu;\n", kNumSymbols);
+    fprintf(f, "void gfx_fixup_prebaked_meshes(void) {\n");
+    for (size_t i = 0; i < kNumSymbols; i++) {
+        if (kSymbols[i].is_painting) {
+            fprintf(f, "    gPrebakedMeshes[%zu].dl_ptr = (const void *)%s.normalDisplayList;\n",
+                    i, kSymbols[i].name);
+        }
+    }
+    fprintf(f, "}\n");
 
     fclose(f);
     printf("[convert_models] Baked %zu Display Lists and %zu unique texture/palette blobs into %s\n",
@@ -273,17 +301,33 @@ def main():
     out_dir = os.path.dirname(out_c)
     os.makedirs(out_dir, exist_ok=True)
 
-    gfx_names = scan_gfx_symbol_names(['actors', 'levels', 'bin'])
+    gfx_names, painting_names = scan_symbol_names(['actors', 'levels', 'bin'])
     defined_syms = get_defined_global_symbols(nm_cmd, obj_files)
     dl_syms = sorted(gfx_names.intersection(defined_syms))
+    painting_syms = sorted(painting_names.intersection(defined_syms))
 
-    extern_decls = '\n'.join(f'extern const Gfx {s}[];' for s in dl_syms)
-    sym_table = '\n'.join(f'    {{"{s}", (const void *){s}}},' for s in dl_syms)
+    extern_decls = '\n'.join(
+        [f'extern const Gfx {s}[];' for s in dl_syms] +
+        [f'extern struct Painting {s};' for s in painting_syms]
+    )
+    sym_table = '\n'.join(
+        [f'    {{"{s}", (const void *){s}, false}},' for s in dl_syms] +
+        [f'    {{"{s}", NULL, true}},' for s in painting_syms]
+    )
+    painting_init = '\n'.join(
+        f'    kSymbols[{len(dl_syms) + idx}].ptr = (const void *){s}.normalDisplayList;'
+        for idx, s in enumerate(painting_syms)
+    )
 
     driver_c = os.path.join(out_dir, 'baker_driver_tmp.c')
     baker_exe = os.path.join(out_dir, 'model_baker_tmp.exe')
 
-    code = DRIVER_TEMPLATE.replace('__EXTERN_DECLS__', extern_decls).replace('__SYM_TABLE__', sym_table)
+    code = (
+        DRIVER_TEMPLATE
+        .replace('__EXTERN_DECLS__', extern_decls)
+        .replace('__SYM_TABLE__', sym_table)
+        .replace('__PAINTING_INIT__', painting_init)
+    )
     with open(driver_c, 'w', encoding='utf-8') as f:
         f.write(code)
 

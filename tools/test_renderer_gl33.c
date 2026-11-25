@@ -871,6 +871,68 @@ int main(int argc, char **argv) {
         assert(px_q3[0] > 0 || px_q3[1] > 0 || px_q3[2] > 0);
     }
 
+    // 18. Mixed Explicit-Mid Frame + Uniform RQ_TARGET_BOTH Command Interpolation
+    {
+        float ortho[4][4], view_id[4][4], m_exp_prev[4][4], m_exp_mid[4][4], m_exp_curr[4][4];
+        float m_uni_prev[4][4], m_uni_curr[4][4];
+        memset(ortho, 0, sizeof(ortho));
+        ortho[0][0] = 1.0f / 120.0f;
+        ortho[1][1] = 1.0f / 120.0f;
+        ortho[2][2] = -1.0f / 200.0f;
+        ortho[3][3] = 1.0f;
+        make_identity(view_id);
+
+        // Explicit object activates mid->has_explicit_mid on the frame
+        make_identity(m_exp_prev); m_exp_prev[3][1] = -80.0f;
+        make_identity(m_exp_mid);  m_exp_mid[3][0]  = -80.0f;
+        make_identity(m_exp_curr); m_exp_curr[3][1] = -80.0f;
+
+        // Uniform (RQ_TARGET_BOTH) object (like Goddard Mario Head / HUD) moves x: -60 -> +60 at y=+60
+        make_identity(m_uni_prev); m_uni_prev[3][0] = -60.0f; m_uni_prev[3][1] = 60.0f;
+        make_identity(m_uni_curr); m_uni_curr[3][0] =  60.0f; m_uni_curr[3][1] = 60.0f;
+
+        // Tick 1
+        rq_reset();
+        rq_push_camera(view_id, ortho);
+        rq_push_lights(&lights);
+        rq_set_interp_scope(0x1010, 0x2010);
+        rq_push_static_mesh_pair(blue_coin_switch_seg8_dl_08000E08, m_exp_prev, m_exp_prev, true, 1);
+        rq_set_interp_scope(0x1011, 0x2011);
+        rq_push_static_mesh(blue_coin_switch_seg8_dl_08000E08, m_uni_prev, true, 1);
+        rq_commit_frame();
+
+        // Tick 2
+        rq_push_camera(view_id, ortho);
+        rq_push_lights(&lights);
+        rq_set_interp_scope(0x1010, 0x2010);
+        rq_push_static_mesh_pair(blue_coin_switch_seg8_dl_08000E08, m_exp_mid, m_exp_curr, true, 1);
+        rq_set_interp_scope(0x1011, 0x2011);
+        rq_push_static_mesh(blue_coin_switch_seg8_dl_08000E08, m_uni_curr, true, 1);
+        rq_commit_frame();
+
+        // At alpha=0.5 -> uniform object must be at x=0, y=60 => pixel (128, 192), NOT stuck at x=+60 (192, 192)!
+        r_begin_frame(256, 256);
+        rq_execute_ex(0.5f);
+        r_end_frame();
+        assert(glGetError() == GL_NO_ERROR);
+        uint8_t px_uni_mid[4] = {0}, px_uni_curr[4] = {0};
+        glReadPixels(128, 192, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px_uni_mid);
+        glReadPixels(192, 192, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px_uni_curr);
+        printf("[INFO] Test 18 (mixed alpha=0.5): uniform_mid=(%u,%u,%u) curr_pos=(%u,%u,%u)\n",
+               px_uni_mid[0], px_uni_mid[1], px_uni_mid[2],
+               px_uni_curr[0], px_uni_curr[1], px_uni_curr[2]);
+        assert(px_uni_mid[0] > 0 || px_uni_mid[1] > 0 || px_uni_mid[2] > 0);
+        assert(px_uni_curr[0] == 0 && px_uni_curr[1] == 0 && px_uni_curr[2] == 0);
+
+        // At alpha=0.75 -> uniform object must be at x=+30, y=60 => NDC +0.25 => pixel (160, 192)
+        r_begin_frame(256, 256);
+        rq_execute_ex(0.75f);
+        r_end_frame();
+        uint8_t px_uni_q3[4] = {0};
+        glReadPixels(160, 192, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px_uni_q3);
+        assert(px_uni_q3[0] > 0 || px_uni_q3[1] > 0 || px_uni_q3[2] > 0);
+    }
+
     mesh_cache_shutdown();
 
     r_shutdown();
