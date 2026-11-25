@@ -540,7 +540,9 @@ void rq_skip_interp_this_tick(void) {
 
 static uint64_t rq_make_interp_key_t(int t, RQCmdType type, const void *ptr) {
     uint64_t h = 0xCBF29CE484222325ULL;
-    uint64_t vals[4] = { s_interp_obj, s_interp_node, (uint64_t)type, (uint64_t)(uintptr_t)ptr };
+    /* When scoped to an object+node, omit ptr so GEO_SWITCH_CASE DL swaps (coins, eyes) still interpolate. */
+    uint64_t ptr_id = (s_interp_obj != 0 && s_interp_node != 0) ? 0ULL : (uint64_t)(uintptr_t)ptr;
+    uint64_t vals[4] = { s_interp_obj, s_interp_node, (uint64_t)type, ptr_id };
     for (int i = 0; i < 4; i++) {
         h ^= vals[i];
         h *= 0x100000001B3ULL;
@@ -1378,8 +1380,7 @@ static void rq_execute_frame(const RQFrame *curr, const RQFrame *exec_prev, floa
                 float imodel[4][4];
                 if (do_interp) {
                     const RQCmd *p = find_prev_cmd(prev, c->interp_key, RQ_CMD_DRAW_STATIC_MESH);
-                    if (p && p->data.mesh.dl_ptr == c->data.mesh.dl_ptr &&
-                        interp_mat4(imodel, p->data.mesh.model, c->data.mesh.model, alpha)) {
+                    if (p && interp_mat4(imodel, p->data.mesh.model, c->data.mesh.model, alpha)) {
                         model_ptr = imodel;
                     }
                 }
