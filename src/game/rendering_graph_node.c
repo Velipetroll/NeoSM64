@@ -1272,7 +1272,9 @@ void geo_process_node_and_siblings(struct GraphNode *firstNode) {
         if (curGraphNode->flags & GRAPH_RENDER_ACTIVE) {
             uint64_t objScope = (uint64_t)(uintptr_t)gCurGraphNodeObject ^
                                 ((uint64_t)(uintptr_t)gCurGraphNodeHeldObject << 1);
-            rq_set_interp_scope(objScope, (uint64_t)(uintptr_t)curGraphNode);
+            struct GraphNode *scopeNode =
+                (parent != NULL && parent->type == GRAPH_NODE_TYPE_SWITCH_CASE) ? parent : curGraphNode;
+            rq_set_interp_scope(objScope, (uint64_t)(uintptr_t)scopeNode);
             if (curGraphNode->flags & GRAPH_RENDER_CHILDREN_FIRST) {
                 geo_try_process_children(curGraphNode);
             } else {
