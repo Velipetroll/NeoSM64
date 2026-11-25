@@ -346,9 +346,9 @@ static GL33ShaderEntry *create_shader(uint32_t shader_id) {
             "    vec2 ts = max(texSize, vec2(1.0));\n"
             "    vec2 offset = fract(uvTexels - vec2(0.5));\n"
             "    offset -= step(1.0, offset.x + offset.y);\n"
-            "    vec4 c0 = texture(tex, (uvTexels - offset) / ts);\n"
-            "    vec4 c1 = texture(tex, (uvTexels - vec2(offset.x - sign(offset.x), offset.y)) / ts);\n"
-            "    vec4 c2 = texture(tex, (uvTexels - vec2(offset.x, offset.y - sign(offset.y))) / ts);\n"
+            "    vec4 c0 = textureLod(tex, (uvTexels - offset) / ts, 0.0);\n"
+            "    vec4 c1 = textureLod(tex, (uvTexels - vec2(offset.x - sign(offset.x), offset.y)) / ts, 0.0);\n"
+            "    vec4 c2 = textureLod(tex, (uvTexels - vec2(offset.x, offset.y - sign(offset.y))) / ts, 0.0);\n"
             "    return c0 + abs(offset.x) * (c1 - c0) + abs(offset.y) * (c2 - c0);\n"
             "}\n");
     }
@@ -360,13 +360,13 @@ static GL33ShaderEntry *create_shader(uint32_t shader_id) {
         flen += snprintf(fs + flen, sizeof(fs) - flen,
             opt_three_pt
                 ? "    vec4 tex0 = tex2D3PointFilter(u_Tex0, v_UV, u_TexSize.xy);\n"
-                : "    vec4 tex0 = texture(u_Tex0, v_UV / max(u_TexSize.xy, vec2(1.0)));\n");
+                : "    vec4 tex0 = textureLod(u_Tex0, v_UV / max(u_TexSize.xy, vec2(1.0)), 0.0);\n");
     }
     if (use_tex1) {
         flen += snprintf(fs + flen, sizeof(fs) - flen,
             opt_three_pt
                 ? "    vec4 tex1 = tex2D3PointFilter(u_Tex1, v_UV, u_TexSize.zw);\n"
-                : "    vec4 tex1 = texture(u_Tex1, v_UV / max(u_TexSize.zw, vec2(1.0)));\n");
+                : "    vec4 tex1 = textureLod(u_Tex1, v_UV / max(u_TexSize.zw, vec2(1.0)), 0.0);\n");
     }
 
     flen += snprintf(fs + flen, sizeof(fs) - flen,
@@ -919,13 +919,8 @@ static GLenum desired_gl_mag_filter(const GPUTexture *tex) {
 }
 
 static GLenum desired_gl_min_filter(const GPUTexture *tex) {
-    if (!tex || !tex->linear_filter || r_state.filter_mode == 0) {
-        return GL_NEAREST_MIPMAP_NEAREST;
-    }
-    if (r_state.filter_mode == 1) {
-        return GL_LINEAR_MIPMAP_LINEAR;
-    }
-    return GL_NEAREST_MIPMAP_LINEAR;
+    /* N64 textures have G_TX_NOLOD (single base level); mipmaps bleed interior eyes/edges into clamped borders. */
+    return desired_gl_mag_filter(tex);
 }
 
 static void bind_texture_with_filter(GPUTexture *tex) {
@@ -1037,11 +1032,9 @@ GPUTexture *r_upload_texture_n64(const void *data, uint8_t fmt, uint8_t siz,
 
     glGenTextures(1, &tex->gl_tex);
     glBindTexture(GL_TEXTURE_2D, tex->gl_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)width, (GLsizei)height, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
-    glGenerateMipmap(GL_TEXTURE_2D);
-    if (r_state.has_anisotropy) {
-        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, r_state.max_anisotropy);
-    }
     GLenum min_filt = desired_gl_min_filter(tex);
     GLenum mag_filt = desired_gl_mag_filter(tex);
     tex->cur_gl_min_filter = min_filt;

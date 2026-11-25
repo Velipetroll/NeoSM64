@@ -933,6 +933,138 @@ int main(int argc, char **argv) {
         assert(px_uni_q3[0] > 0 || px_uni_q3[1] > 0 || px_uni_q3[2] > 0);
     }
 
+    // 19. Goomba Clamped Border Sampling (No Mipmap Bleed of Interior Eyes into Out-of-Range UVs)
+    {
+        uint8_t face_rgba16[32 * 32 * 2];
+        // Border ring (row/col 0 and 31) = brown (20,9,0,1) -> 0xA241; interior = pure white 0xFFFF
+        for (int y = 0; y < 32; y++) {
+            for (int x = 0; x < 32; x++) {
+                uint16_t texel = (x == 0 || x == 31 || y == 0 || y == 31) ? 0xA241u : 0xFFFFu;
+                face_rgba16[(y * 32 + x) * 2 + 0] = (uint8_t)(texel >> 8);
+                face_rgba16[(y * 32 + x) * 2 + 1] = (uint8_t)(texel & 0xFF);
+            }
+        }
+        GPUTexture *goomba_tex = r_upload_texture_n64(face_rgba16, G_IM_FMT_RGBA, G_IM_SIZ_16b,
+                                                      32, 32, NULL, G_TX_CLAMP, G_TX_CLAMP, true);
+        assert(goomba_tex != NULL);
+
+        float ortho[4][4], view_id[4][4], m_id[4][4];
+        memset(ortho, 0, sizeof(ortho));
+        ortho[0][0] = 1.0f; ortho[1][1] = 1.0f; ortho[2][2] = -0.1f; ortho[3][3] = 1.0f;
+        make_identity(view_id);
+        make_identity(m_id);
+
+        Gfx cc_mod = gsDPSetCombineMode(G_CC_MODULATERGB, G_CC_MODULATERGB);
+        StaticMaterial gmat;
+        memset(&gmat, 0, sizeof(gmat));
+        gmat.cc_w0 = (uint32_t)cc_mod.words.w0;
+        gmat.cc_w1 = (uint32_t)cc_mod.words.w1;
+        gmat.geometry_mode = G_SHADE | G_SHADING_SMOOTH;
+        gmat.other_mode_l = G_RM_OPA_SURF;
+        memset(gmat.env_color, 255, 4);
+
+        // Large triangle spanning steep out-of-range clamped UVs [-108..-1] x [0..47]
+        RenderVertex gv[3];
+        memset(gv, 0, sizeof(gv));
+        for (int k = 0; k < 3; k++) {
+            gv[k].pos[2] = -2.0f;
+            gv[k].color_or_normal[0] = 1.0f;
+            gv[k].color_or_normal[1] = 1.0f;
+            gv[k].color_or_normal[2] = 1.0f;
+            gv[k].color_or_normal[3] = 1.0f;
+        }
+        gv[0].pos[0] = -1.0f; gv[0].pos[1] = -1.0f; gv[0].uv[0] = -108.0f; gv[0].uv[1] = 0.0f;
+        gv[1].pos[0] =  1.0f; gv[1].pos[1] = -1.0f; gv[1].uv[0] =   -1.0f; gv[1].uv[1] = 47.0f;
+        gv[2].pos[0] =  0.0f; gv[2].pos[1] =  1.0f; gv[2].uv[0] =  -50.0f; gv[2].uv[1] = 20.0f;
+
+        for (uint32_t fmode = 1; fmode <= 2; fmode++) {
+            r_set_filter_mode(fmode);
+            r_begin_frame(128, 128);
+            r_set_camera(view_id, ortho);
+            r_draw_dynamic_tris_tex(gv, 3, &gmat, goomba_tex, m_id, false);
+            r_end_frame();
+            assert(glGetError() == GL_NO_ERROR);
+            uint8_t px_back[4] = {0};
+            glReadPixels(64, 48, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px_back);
+            printf("[INFO] Test 19 Goomba clamped back (filter=%u): (%u,%u,%u)\n",
+                   fmode, px_back[0], px_back[1], px_back[2]);
+            assert(px_back[0] >= 155 && px_back[0] <= 175);
+            assert(px_back[1] >= 65  && px_back[1] <= 85);
+            assert(px_back[2] <= 5); // Must NOT bleed white eye/blue channel into border!
+        }
+        r_set_filter_mode(2);
+        r_free_texture(goomba_tex);
+    }
+
+    // 20. 2D IA4 Text Rendering: G_CC_FADEA env_color + Per-Target Matrix/Env Interpolation
+    {
+        // Solid 16x8 IA4 glyph (0xFF nibbles => intensity=7 -> 255, alpha=1 -> 255)
+        uint8_t ia4_glyph[16 * 8 / 2];
+        memset(ia4_glyph, 0xFF, sizeof(ia4_glyph));
+
+        RenderVertex tverts[6] = {
+            {{0.0f,  0.0f, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, { 0.0f, 8.0f}},
+            {{8.0f,  0.0f, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, { 0.0f, 0.0f}},
+            {{8.0f, 16.0f, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {15.0f, 0.0f}},
+            {{0.0f,  0.0f, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, { 0.0f, 8.0f}},
+            {{8.0f, 16.0f, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {15.0f, 0.0f}},
+            {{0.0f, 16.0f, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {15.0f, 8.0f}},
+        };
+        StaticMaterial tmat;
+        memset(&tmat, 0, sizeof(tmat));
+        const Gfx cc_fadea = gsDPSetCombineMode(G_CC_FADEA, G_CC_FADEA);
+        tmat.cc_w0 = (uint32_t)cc_fadea.words.w0;
+        tmat.cc_w1 = (uint32_t)cc_fadea.words.w1;
+        tmat.other_mode_l = G_RM_XLU_SURF;
+        memset(tmat.env_color, 255, 4);
+
+        // Tick 1: position (156, 100), env=(20, 60, 220, 255)
+        rq_reset();
+        rq_2d_mtx_identity();
+        rq_2d_mtx_translate(false, 156.0f, 100.0f, 0.0f);
+        rq_2d_set_env_color(20, 60, 220, 255);
+        rq_push_dynamic_tris_2d(tverts, 6, &tmat, NULL, ia4_glyph,
+                                G_IM_FMT_IA, G_IM_SIZ_4b, 16, 8, G_TX_CLAMP, G_TX_CLAMP, false);
+        rq_commit_frame();
+
+        // Tick 2: MID=(156, 112) env=(120, 60, 120, 255), CURR=(156, 124) env=(220, 60, 20, 255)
+        rq_2d_mtx_identity();
+        rq_set_target_mask(RQ_TARGET_MID);
+        rq_2d_mtx_translate(false, 156.0f, 112.0f, 0.0f);
+        rq_2d_set_env_color(120, 60, 120, 255);
+        rq_set_target_mask(RQ_TARGET_CURR);
+        rq_2d_mtx_translate(false, 156.0f, 124.0f, 0.0f);
+        rq_2d_set_env_color(220, 60, 20, 255);
+        rq_set_target_mask(RQ_TARGET_BOTH);
+        rq_push_dynamic_tris_2d(tverts, 6, &tmat, NULL, ia4_glyph,
+                                G_IM_FMT_IA, G_IM_SIZ_4b, 16, 8, G_TX_CLAMP, G_TX_CLAMP, false);
+        rq_commit_frame();
+
+        // At alpha=0.5 (subframe MID), glyph must be centered around (160, 120) -> px(128, 128) with env ~(120,60,120)
+        r_begin_frame(256, 256);
+        rq_execute_2d_ex(0.5f);
+        r_end_frame();
+        assert(glGetError() == GL_NO_ERROR);
+        uint8_t px_txt_mid[4] = {0}, px_txt_curr[4] = {0};
+        glReadPixels(128, 128, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px_txt_mid);
+        // Check curr-only position at y=132 -> screen y ~ 140 => glyph should NOT be there yet at alpha=0.5
+        glReadPixels(128, 142, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px_txt_curr);
+        printf("[INFO] Test 20 2D text (alpha=0.5): mid_rgb=(%u,%u,%u) curr_rgb=(%u,%u,%u)\n",
+               px_txt_mid[0], px_txt_mid[1], px_txt_mid[2],
+               px_txt_curr[0], px_txt_curr[1], px_txt_curr[2]);
+        assert(px_txt_mid[0] >= 110 && px_txt_mid[0] <= 130);
+        assert(px_txt_mid[1] >= 50  && px_txt_mid[1] <= 70);
+        assert(px_txt_mid[2] >= 110 && px_txt_mid[2] <= 130);
+        assert(px_txt_curr[0] == 0 && px_txt_curr[2] == 0);
+
+        // At alpha=1.0 (CURR), glyph must be red (220, 60, 20) at y=140
+        r_begin_frame(256, 256);
+        rq_execute_2d_ex(1.0f);
+        r_end_frame();
+        glReadPixels(128, 142, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px_txt_curr);
+        assert(px_txt_curr[0] >= 210 && px_txt_curr[2] <= 30);
+    }
+
     mesh_cache_shutdown();
 
     r_shutdown();

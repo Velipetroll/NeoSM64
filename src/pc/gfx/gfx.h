@@ -279,6 +279,7 @@ void rq_get_clear_color(float out[4]);
 void rq_execute(void);
 void rq_execute_ex(float alpha);
 void rq_execute_2d(void);
+void rq_execute_2d_ex(float alpha);
 void rq_commit_frame(void);
 void rq_set_target_mask(uint8_t mask);
 uint8_t rq_get_target_mask(void);

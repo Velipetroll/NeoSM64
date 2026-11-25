@@ -226,7 +226,7 @@ void render_generic_char(u8 c) {
     const void *tex_ptr = packedTexture;
     u8 siz = G_IM_SIZ_4b;
     u32 tw = 16, th = 8;
-    u8 cm = G_TX_WRAP;
+    u8 cm = G_TX_CLAMP;
 #endif
     StaticMaterial mat;
     memset(&mat, 0, sizeof(mat));
@@ -234,14 +234,8 @@ void render_generic_char(u8 c) {
     mat.cc_w0 = cc.words.w0;
     mat.cc_w1 = cc.words.w1;
     mat.other_mode_l = G_RM_XLU_SURF;
-    float env[4];
-    rq_2d_get_env_color(env);
-    for (int i = 0; i < 4; i++) {
-        mat.env_color[i] = (uint8_t)(env[i] * 255.0f + 0.5f);
-    }
-    float model[4][4];
-    rq_2d_mtx_top(model);
-    rq_push_dynamic_tris_2d(verts, 6, &mat, model, tex_ptr,
+    memset(mat.env_color, 255, sizeof(mat.env_color));
+    rq_push_dynamic_tris_2d(verts, 6, &mat, NULL, tex_ptr,
                             G_IM_FMT_IA, siz, tw, th, cm, cm, false);
 }
 
@@ -571,8 +565,10 @@ void print_hud_lut_string(s8 hudLUT, s16 x, s16 y, const u8 *str) {
                 const void *tex = (hudLUT == HUD_LUT_JPMENU) ? hudLUT1[str[strPos]] : hudLUT2[str[strPos]];
                 float env[4];
                 rq_2d_get_env_color(env);
-                rq_push_quad_2d((float)curX, (float)curY, 16.0f, 16.0f,
-                                tex, G_IM_FMT_RGBA, G_IM_SIZ_16b, 16, 16, env);
+                rq_push_quad_2d_ex((float)curX, (float)curY, 16.0f, 16.0f,
+                                   0.0f, 0.0f, 16.0f, 16.0f,
+                                   tex, G_IM_FMT_RGBA, G_IM_SIZ_16b, 16, 16,
+                                   G_TX_CLAMP, G_TX_CLAMP, false, env);
             }
 
             curX += xStride;
@@ -640,12 +636,16 @@ void print_menu_generic_string(s16 x, s16 y, const u8 *str) {
             {
                 float env[4];
                 rq_2d_get_env_color(env);
-                rq_push_quad_2d((float)curX, (float)curY, 8.0f, 8.0f,
-                                fontLUT[str[strPos]], G_IM_FMT_IA, G_IM_SIZ_8b, 8, 8, env);
+                rq_push_quad_2d_ex((float)curX, (float)curY, 8.0f, 8.0f,
+                                   0.0f, 0.0f, 8.0f, 8.0f,
+                                   fontLUT[str[strPos]], G_IM_FMT_IA, G_IM_SIZ_8b, 8, 8,
+                                   G_TX_CLAMP, G_TX_CLAMP, false, env);
 #ifndef VERSION_EU
                 if (mark != DIALOG_MARK_NONE) {
-                    rq_push_quad_2d((float)(curX + 6), (float)(curY - 7), 8.0f, 8.0f,
-                                    fontLUT[mark + 0xEF], G_IM_FMT_IA, G_IM_SIZ_8b, 8, 8, env);
+                    rq_push_quad_2d_ex((float)(curX + 6), (float)(curY - 7), 8.0f, 8.0f,
+                                       0.0f, 0.0f, 8.0f, 8.0f,
+                                       fontLUT[mark + 0xEF], G_IM_FMT_IA, G_IM_SIZ_8b, 8, 8,
+                                       G_TX_CLAMP, G_TX_CLAMP, false, env);
                     mark = DIALOG_MARK_NONE;
                 }
 #endif
@@ -675,8 +675,10 @@ void print_credits_string(s16 x, s16 y, const u8 *str) {
             default:
             {
                 static const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-                rq_push_quad_2d((float)curX, (float)curY, 8.0f, 8.0f,
-                                fontLUT[str[strPos]], G_IM_FMT_RGBA, G_IM_SIZ_16b, 8, 8, white);
+                rq_push_quad_2d_ex((float)curX, (float)curY, 8.0f, 8.0f,
+                                   0.0f, 0.0f, 8.0f, 8.0f,
+                                   fontLUT[str[strPos]], G_IM_FMT_RGBA, G_IM_SIZ_16b, 8, 8,
+                                   G_TX_CLAMP, G_TX_CLAMP, false, white);
             }
                 curX += 7;
                 break;
@@ -925,8 +927,9 @@ void render_dialog_box_type(struct DialogEntry *dialog, s8 linesPerBox) {
     switch (gDialogBoxType) {
         case DIALOG_TYPE_ROTATE: // Renders a dialog black box with zoom and rotation
             if (gDialogBoxState == DIALOG_STATE_OPENING || gDialogBoxState == DIALOG_STATE_CLOSING) {
-                f32 interpScale = gDialogBoxScale + (gDialogBoxState == DIALOG_STATE_OPENING ? -1.0f : 1.0f);
-                f32 interpRot = gDialogBoxOpenTimer + (gDialogBoxState == DIALOG_STATE_OPENING ? -3.75f : 3.75f);
+                /* render_dialog_entries stepped scale/timer BEFORE drawing: -1.5/-7.5 (open) or +2.0/+10.0 (close). */
+                f32 interpScale = gDialogBoxScale + (gDialogBoxState == DIALOG_STATE_OPENING ? 0.75f : -1.0f);
+                f32 interpRot = gDialogBoxOpenTimer + (gDialogBoxState == DIALOG_STATE_OPENING ? 3.75f : -5.0f);
                 if (interpScale < 0.01f) interpScale = gDialogBoxScale;
                 rq_set_target_mask(RQ_TARGET_MID);
                 create_dl_scale_matrix(MENU_MTX_NOPUSH, 1.0 / interpScale, 1.0 / interpScale, 1.0f);
@@ -941,7 +944,7 @@ void render_dialog_box_type(struct DialogEntry *dialog, s8 linesPerBox) {
             break;
         case DIALOG_TYPE_ZOOM: // Renders a dialog white box with zoom
             if (gDialogBoxState == DIALOG_STATE_OPENING || gDialogBoxState == DIALOG_STATE_CLOSING) {
-                f32 interpScale = gDialogBoxScale + (gDialogBoxState == DIALOG_STATE_OPENING ? -1.0f : 1.0f);
+                f32 interpScale = gDialogBoxScale + (gDialogBoxState == DIALOG_STATE_OPENING ? 1.0f : -1.0f);
                 if (interpScale < 0.01f) interpScale = gDialogBoxScale;
                 rq_set_target_mask(RQ_TARGET_MID);
                 create_dl_translation_matrix(MENU_MTX_NOPUSH, 65.0 - (65.0 / interpScale),
@@ -981,6 +984,7 @@ void change_and_flash_dialog_text_color_lines(s8 colorMode, s8 lineNum) {
     } else {
         switch (gDialogBoxType) {
             case DIALOG_TYPE_ROTATE:
+                rq_2d_set_env_color(255, 255, 255, 255);
                 break;
             case DIALOG_TYPE_ZOOM:
                 rq_2d_set_env_color(0, 0, 0, 255);
@@ -1231,7 +1235,7 @@ void handle_dialog_text_and_pages(s8 colorMode, struct DialogEntry *dialog, s8 l
         gDialogY -= gDialogScrollOffsetY;
 #else
         rq_set_target_mask(RQ_TARGET_MID);
-        create_dl_translation_matrix(MENU_MTX_NOPUSH, 0, (f32)(gDialogScrollOffsetY + dialog->linesPerBox), 0);
+        create_dl_translation_matrix(MENU_MTX_NOPUSH, 0, (f32)(gDialogScrollOffsetY - dialog->linesPerBox), 0);
         rq_set_target_mask(RQ_TARGET_CURR);
         create_dl_translation_matrix(MENU_MTX_NOPUSH, 0, (f32) gDialogScrollOffsetY, 0);
         rq_set_target_mask(RQ_TARGET_BOTH);
@@ -2993,6 +2997,7 @@ s16 render_menus_and_dialogs() {
     s16 mode = 0;
 
     create_dl_ortho_matrix();
+    rq_2d_set_env_color(255, 255, 255, 255);
 
     if (gMenuMode != -1) {
         switch (gMenuMode) {
@@ -3015,11 +3020,13 @@ s16 render_menus_and_dialogs() {
         // The Peach "Dear Mario" message needs to be repositioned separately
         if (gDialogID == 20) {
             print_peach_letter_message();
+            rq_2d_set_env_color(255, 255, 255, 255);
             return mode;
         }
 
         render_dialog_entries();
         gDialogColorFadeTimer = (s16) gDialogColorFadeTimer + 0x1000;
     }
+    rq_2d_set_env_color(255, 255, 255, 255);
     return mode;
 }

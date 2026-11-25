@@ -1018,12 +1018,27 @@ void rq_push_quad_2d(float x, float y, float w, float h,
     float u1 = tex_data ? (float)tex_w : 1.0f;
     float v1 = tex_data ? (float)tex_h : 1.0f;
     rq_push_quad_2d_ex(x, y, w, h, 0.0f, 0.0f, u1, v1,
-                       tex_data, fmt, siz, tex_w, tex_h, 0, 0, false, color);
+                       tex_data, fmt, siz, tex_w, tex_h, 2 /* G_TX_CLAMP */, 2 /* G_TX_CLAMP */, false, color);
+}
+
+static bool rq_2d_has_exp_mid(bool uses_stack, bool uses_env) {
+    if (s_rq_target_mask != RQ_TARGET_BOTH) return true;
+    if (uses_stack && rq_2d_sp[0] != rq_2d_sp[1]) return true;
+    if (uses_stack &&
+        memcmp(rq_2d_stack[0][rq_2d_sp[0]], rq_2d_stack[1][rq_2d_sp[1]], sizeof(rq_2d_stack[0][0])) != 0) {
+        return true;
+    }
+    if (uses_env && (rq_2d_env_set[0] || rq_2d_env_set[1]) &&
+        memcmp(rq_2d_env[0], rq_2d_env[1], sizeof(rq_2d_env[0])) != 0) {
+        return true;
+    }
+    return false;
 }
 
 void rq_push_mesh_2d(const void *dl_ptr, const float model[4][4]) {
     if (!dl_ptr) return;
-    bool exp_mid = (s_rq_target_mask != RQ_TARGET_BOTH);
+    bool exp_mid = rq_2d_has_exp_mid(model == NULL, true);
+    if (exp_mid) s_rq_frames[s_rq_build_mid_idx].has_explicit_mid = true;
     for (int t = 0; t < 2; t++) {
         if (!(s_rq_target_mask & (1u << t))) continue;
         RQFrame *b = rq_build_frame_for(t);
@@ -1049,7 +1064,8 @@ void rq_push_dynamic_tris_2d(const RenderVertex *verts, size_t vert_count,
                              uint32_t tex_w, uint32_t tex_h,
                              uint8_t cms, uint8_t cmt, bool linear_filter) {
     if (!mat) return;
-    bool exp_mid = (s_rq_target_mask != RQ_TARGET_BOTH);
+    bool exp_mid = rq_2d_has_exp_mid(model == NULL, model == NULL);
+    if (exp_mid) s_rq_frames[s_rq_build_mid_idx].has_explicit_mid = true;
     for (int t = 0; t < 2; t++) {
         if (!(s_rq_target_mask & (1u << t))) continue;
         RQFrame *b = rq_build_frame_for(t);
@@ -1060,24 +1076,26 @@ void rq_push_dynamic_tris_2d(const RenderVertex *verts, size_t vert_count,
         c->type = RQ_2D_DYNAMIC_TRIS;
         c->has_explicit_mid = exp_mid;
         c->interp_key = rq_make_interp_key_2d_t(t, RQ_2D_DYNAMIC_TRIS, tex_data);
-        rq_fill_dyn_data(&c->data.dyn, off, vert_count, mat, model,
+        /* When model is NULL, capture per-target 2D stack & env color so MID/CURR splits work. */
+        StaticMaterial mat_copy = *mat;
+        const float (*m_ptr)[4] = model;
+        if (!m_ptr) {
+            m_ptr = rq_2d_stack[t][rq_2d_sp[t]];
+            if (rq_2d_env_set[t]) {
+                for (int k = 0; k < 4; k++) {
+                    mat_copy.env_color[k] = (uint8_t)(rq_2d_env[t][k] * 255.0f + 0.5f);
+                }
+            }
+        }
+        rq_fill_dyn_data(&c->data.dyn, off, vert_count, &mat_copy, m_ptr,
                          tex_data, fmt, siz, tex_w, tex_h, cms, cmt, linear_filter);
     }
 }
 
-static void rq_exec_dyn(const RQDynTrisData *d, const RenderVertex *verts, const float model[4][4], bool is_2d) {
-    GPUTexture *tex = NULL;
-    if (d->tex_data) {
-        tex = mesh_cache_get_texture_n64(d->tex_data, d->fmt, d->siz,
-                                         d->tex_w, d->tex_h, NULL,
-                                         d->cms, d->cmt, d->linear_filter);
-    }
-    r_draw_dynamic_tris_tex(verts, d->vert_count, &d->mat, tex, model, is_2d);
-}
-
-static bool interp_mat4(float out[4][4], const float a[4][4], const float b[4][4], float alpha) {
+static bool interp_mat4_thresh(float out[4][4], const float a[4][4], const float b[4][4],
+                               float alpha, float max_dist_sq) {
     float dx = b[3][0] - a[3][0], dy = b[3][1] - a[3][1], dz = b[3][2] - a[3][2];
-    if (dx * dx + dy * dy + dz * dz > 500.0f * 500.0f) {
+    if (dx * dx + dy * dy + dz * dz > max_dist_sq) {
         return false;
     }
     for (int r = 0; r < 3; r++) {
@@ -1103,6 +1121,74 @@ static bool interp_mat4(float out[4][4], const float a[4][4], const float b[4][4
     out[3][2] = a[3][2] + (b[3][2] - a[3][2]) * alpha;
     out[3][3] = a[3][3] + (b[3][3] - a[3][3]) * alpha;
     return true;
+}
+
+static bool interp_mat4(float out[4][4], const float a[4][4], const float b[4][4], float alpha) {
+    return interp_mat4_thresh(out, a, b, alpha, 500.0f * 500.0f);
+}
+
+static void rq_exec_dyn_interp(const RQDynTrisData *d, const RQDynTrisData *prev_d,
+                               const RenderVertex *curr_verts, const RenderVertex *prev_verts,
+                               float alpha, float max_mat_dist_sq, float max_vert_dist_sq, bool is_2d) {
+    const RenderVertex *verts = curr_verts;
+    const float (*model_ptr)[4] = d->has_model ? d->model : NULL;
+    const StaticMaterial *mat_ptr = &d->mat;
+    float imodel[4][4];
+    StaticMaterial imat;
+
+    if (prev_d && prev_verts && prev_d->vert_count == d->vert_count &&
+        prev_d->has_model == d->has_model &&
+        d->vert_count <= (sizeof(s_interp_dyn_scratch) / sizeof(s_interp_dyn_scratch[0]))) {
+        bool jump = false;
+        if (d->has_model) {
+            if (interp_mat4_thresh(imodel, prev_d->model, d->model, alpha, max_mat_dist_sq)) {
+                model_ptr = imodel;
+            } else if (is_2d) {
+                jump = true;
+            }
+        }
+        for (uint32_t v = 0; !jump && v < d->vert_count; v++) {
+            float dx = curr_verts[v].pos[0] - prev_verts[v].pos[0];
+            float dy = curr_verts[v].pos[1] - prev_verts[v].pos[1];
+            float dz = curr_verts[v].pos[2] - prev_verts[v].pos[2];
+            if (dx * dx + dy * dy + dz * dz > max_vert_dist_sq) {
+                jump = true;
+                break;
+            }
+            s_interp_dyn_scratch[v] = curr_verts[v];
+            s_interp_dyn_scratch[v].pos[0] = prev_verts[v].pos[0] + dx * alpha;
+            s_interp_dyn_scratch[v].pos[1] = prev_verts[v].pos[1] + dy * alpha;
+            s_interp_dyn_scratch[v].pos[2] = prev_verts[v].pos[2] + dz * alpha;
+            for (int k = 0; k < 4; k++) {
+                s_interp_dyn_scratch[v].color_or_normal[k] =
+                    prev_verts[v].color_or_normal[k] + (curr_verts[v].color_or_normal[k] - prev_verts[v].color_or_normal[k]) * alpha;
+            }
+            for (int k = 0; k < 2; k++) {
+                s_interp_dyn_scratch[v].uv[k] =
+                    prev_verts[v].uv[k] + (curr_verts[v].uv[k] - prev_verts[v].uv[k]) * alpha;
+            }
+        }
+        if (!jump) {
+            verts = s_interp_dyn_scratch;
+            imat = d->mat;
+            for (int k = 0; k < 4; k++) {
+                imat.env_color[k] = (uint8_t)(prev_d->mat.env_color[k] + (d->mat.env_color[k] - prev_d->mat.env_color[k]) * alpha + 0.5f);
+                imat.prim_color[k] = (uint8_t)(prev_d->mat.prim_color[k] + (d->mat.prim_color[k] - prev_d->mat.prim_color[k]) * alpha + 0.5f);
+                imat.fog_color[k] = (uint8_t)(prev_d->mat.fog_color[k] + (d->mat.fog_color[k] - prev_d->mat.fog_color[k]) * alpha + 0.5f);
+            }
+            mat_ptr = &imat;
+        } else {
+            model_ptr = d->has_model ? d->model : NULL;
+        }
+    }
+
+    GPUTexture *tex = NULL;
+    if (d->tex_data) {
+        tex = mesh_cache_get_texture_n64(d->tex_data, d->fmt, d->siz,
+                                         d->tex_w, d->tex_h, NULL,
+                                         d->cms, d->cmt, d->linear_filter);
+    }
+    r_draw_dynamic_tris_tex(verts, d->vert_count, mat_ptr, tex, model_ptr, is_2d);
 }
 
 static int rq_ensure_3d_hash(const RQFrame *prev) {
@@ -1304,45 +1390,17 @@ static void rq_execute_frame(const RQFrame *curr, const RQFrame *exec_prev, floa
             }
             case RQ_CMD_DRAW_DYNAMIC_TRIS: {
                 const RQDynTrisData *d = &c->data.dyn;
-                const RenderVertex *verts = &curr->dyn_verts[d->vert_offset];
-                const float (*model_ptr)[4] = d->has_model ? d->model : NULL;
-                float imodel[4][4];
+                const RQDynTrisData *prev_d = NULL;
+                const RenderVertex *prev_verts = NULL;
                 if (do_interp) {
                     const RQCmd *p = find_prev_cmd(prev, c->interp_key, RQ_CMD_DRAW_DYNAMIC_TRIS);
-                    if (p && p->data.dyn.vert_count == d->vert_count &&
-                        p->data.dyn.has_model == d->has_model) {
-                        if (d->has_model && interp_mat4(imodel, p->data.dyn.model, d->model, alpha)) {
-                            model_ptr = imodel;
-                        }
-                        const RenderVertex *pv = &prev->dyn_verts[p->data.dyn.vert_offset];
-                        bool jump = false;
-                        if (d->vert_count > (sizeof(s_interp_dyn_scratch) / sizeof(s_interp_dyn_scratch[0]))) {
-                            jump = true;
-                        }
-                        for (uint32_t v = 0; !jump && v < d->vert_count; v++) {
-                            float dx = verts[v].pos[0] - pv[v].pos[0];
-                            float dy = verts[v].pos[1] - pv[v].pos[1];
-                            float dz = verts[v].pos[2] - pv[v].pos[2];
-                            if (dx * dx + dy * dy + dz * dz > 300.0f * 300.0f) {
-                                jump = true;
-                                break;
-                            }
-                            s_interp_dyn_scratch[v] = verts[v];
-                            s_interp_dyn_scratch[v].pos[0] = pv[v].pos[0] + dx * alpha;
-                            s_interp_dyn_scratch[v].pos[1] = pv[v].pos[1] + dy * alpha;
-                            s_interp_dyn_scratch[v].pos[2] = pv[v].pos[2] + dz * alpha;
-                            for (int k = 0; k < 4; k++) {
-                                s_interp_dyn_scratch[v].color_or_normal[k] =
-                                    pv[v].color_or_normal[k] + (verts[v].color_or_normal[k] - pv[v].color_or_normal[k]) * alpha;
-                            }
-                            for (int k = 0; k < 2; k++) {
-                                s_interp_dyn_scratch[v].uv[k] = pv[v].uv[k] + (verts[v].uv[k] - pv[v].uv[k]) * alpha;
-                            }
-                        }
-                        if (!jump) verts = s_interp_dyn_scratch;
+                    if (p) {
+                        prev_d = &p->data.dyn;
+                        prev_verts = &prev->dyn_verts[p->data.dyn.vert_offset];
                     }
                 }
-                rq_exec_dyn(d, verts, model_ptr, false);
+                rq_exec_dyn_interp(d, prev_d, &curr->dyn_verts[d->vert_offset], prev_verts,
+                                   alpha, 500.0f * 500.0f, 300.0f * 300.0f, false);
                 break;
             }
         }
@@ -1408,7 +1466,9 @@ static void rq_execute_2d_frame(const RQFrame *f, const RQFrame *exec_prev, floa
                 memcpy(col, c->data.quad.color, sizeof(col));
                 if (do_interp) {
                     const RQ2DCmd *p = find_prev_2d_cmd(prev, c->interp_key, RQ_2D_QUAD);
-                    if (p && p->data.quad.tex_data == c->data.quad.tex_data) {
+                    if (p && p->data.quad.tex_data == c->data.quad.tex_data &&
+                        fabsf(x - p->data.quad.x) <= 48.0f && fabsf(y - p->data.quad.y) <= 48.0f &&
+                        fabsf(w - p->data.quad.w) <= 48.0f && fabsf(h - p->data.quad.h) <= 48.0f) {
                         x  = p->data.quad.x  + (x  - p->data.quad.x)  * alpha;
                         y  = p->data.quad.y  + (y  - p->data.quad.y)  * alpha;
                         w  = p->data.quad.w  + (w  - p->data.quad.w)  * alpha;
@@ -1442,7 +1502,7 @@ static void rq_execute_2d_frame(const RQFrame *f, const RQFrame *exec_prev, floa
                 if (do_interp) {
                     const RQ2DCmd *p = find_prev_2d_cmd(prev, c->interp_key, RQ_2D_MESH);
                     if (p && p->data.mesh.dl_ptr == c->data.mesh.dl_ptr) {
-                        if (interp_mat4(imodel, p->data.mesh.model, c->data.mesh.model, alpha)) {
+                        if (interp_mat4_thresh(imodel, p->data.mesh.model, c->data.mesh.model, alpha, 48.0f * 48.0f)) {
                             model_ptr = imodel;
                         }
                         if (has_env && p->data.mesh.has_env) {
@@ -1457,35 +1517,17 @@ static void rq_execute_2d_frame(const RQFrame *f, const RQFrame *exec_prev, floa
             }
             case RQ_2D_DYNAMIC_TRIS: {
                 const RQDynTrisData *d = &c->data.dyn;
-                const RenderVertex *verts = &f->dyn_verts[d->vert_offset];
-                const float (*model_ptr)[4] = d->has_model ? d->model : NULL;
-                float imodel[4][4];
+                const RQDynTrisData *prev_d = NULL;
+                const RenderVertex *prev_verts = NULL;
                 if (do_interp) {
                     const RQ2DCmd *p = find_prev_2d_cmd(prev, c->interp_key, RQ_2D_DYNAMIC_TRIS);
-                    if (p && p->data.dyn.vert_count == d->vert_count &&
-                        p->data.dyn.has_model == d->has_model &&
-                        d->vert_count <= (sizeof(s_interp_dyn_scratch) / sizeof(s_interp_dyn_scratch[0]))) {
-                        if (d->has_model && interp_mat4(imodel, p->data.dyn.model, d->model, alpha)) {
-                            model_ptr = imodel;
-                        }
-                        const RenderVertex *pv = &prev->dyn_verts[p->data.dyn.vert_offset];
-                        for (uint32_t v = 0; v < d->vert_count; v++) {
-                            s_interp_dyn_scratch[v] = verts[v];
-                            for (int k = 0; k < 3; k++) {
-                                s_interp_dyn_scratch[v].pos[k] = pv[v].pos[k] + (verts[v].pos[k] - pv[v].pos[k]) * alpha;
-                            }
-                            for (int k = 0; k < 4; k++) {
-                                s_interp_dyn_scratch[v].color_or_normal[k] =
-                                    pv[v].color_or_normal[k] + (verts[v].color_or_normal[k] - pv[v].color_or_normal[k]) * alpha;
-                            }
-                            for (int k = 0; k < 2; k++) {
-                                s_interp_dyn_scratch[v].uv[k] = pv[v].uv[k] + (verts[v].uv[k] - pv[v].uv[k]) * alpha;
-                            }
-                        }
-                        verts = s_interp_dyn_scratch;
+                    if (p) {
+                        prev_d = &p->data.dyn;
+                        prev_verts = &prev->dyn_verts[p->data.dyn.vert_offset];
                     }
                 }
-                rq_exec_dyn(d, verts, model_ptr, true);
+                rq_exec_dyn_interp(d, prev_d, &f->dyn_verts[d->vert_offset], prev_verts,
+                                   alpha, 48.0f * 48.0f, 48.0f * 48.0f, true);
                 break;
             }
         }
@@ -1565,6 +1607,18 @@ void rq_execute_ex(float alpha) {
 
 void rq_execute_2d(void) {
     rq_execute_2d_frame(rq_build_frame_for(1), NULL, 1.0f, NULL, 1.0f);
+}
+
+void rq_execute_2d_ex(float alpha) {
+    if (!s_has_curr_frame) return;
+    const RQFrame *exec_curr = NULL;
+    const RQFrame *exec_prev = NULL;
+    const RQFrame *full_prev = s_has_prev_frame ? &s_rq_frames[s_rq_prev_idx] : NULL;
+    float sub_alpha = 1.0f;
+    if (alpha < 0.0f) alpha = 0.0f;
+    if (alpha > 1.0f) alpha = 1.0f;
+    rq_select_subframes(alpha, &exec_curr, &exec_prev, &sub_alpha);
+    rq_execute_2d_frame(exec_curr, exec_prev, sub_alpha, full_prev, alpha);
 }
 
 uint32_t rq_get_count(void) {

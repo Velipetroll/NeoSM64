@@ -373,8 +373,10 @@ void render_text_labels(void) {
             if (glyphIndex != GLYPH_SPACE) {
                 float gx = (float)(sTextLabels[i]->x + j * 12);
                 float gy = (float)(224 - sTextLabels[i]->y);
-                rq_push_quad_2d(gx, gy, 16.0f, 16.0f, glyphs[glyphIndex],
-                                G_IM_FMT_RGBA, G_IM_SIZ_16b, 16, 16, white);
+                rq_push_quad_2d_ex(gx, gy, 16.0f, 16.0f,
+                                   0.0f, 0.0f, 16.0f, 16.0f, glyphs[glyphIndex],
+                                   G_IM_FMT_RGBA, G_IM_SIZ_16b, 16, 16,
+                                   G_TX_CLAMP, G_TX_CLAMP, false, white);
             }
         }
         mem_pool_free(gEffectsMemoryPool, sTextLabels[i]);
