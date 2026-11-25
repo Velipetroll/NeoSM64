@@ -900,8 +900,8 @@ static void render_painting_gl33(const u8 *img, s16 tWidth, s16 tHeight, s16 *te
         verts[k].color_or_normal[1] = gPaintingMesh[meshVtx].norm[1] / 127.0f;
         verts[k].color_or_normal[2] = gPaintingMesh[meshVtx].norm[2] / 127.0f;
         verts[k].color_or_normal[3] = alpha / 255.0f;
-        verts[k].uv[0] = (float)tx / 32.0f;
-        verts[k].uv[1] = (float)ty / 32.0f;
+        verts[k].uv[0] = (float)tx / 32.0f + 0.5f;
+        verts[k].uv[1] = (float)ty / 32.0f + 0.5f;
 
         vertsMid[k] = verts[k];
         if (sPaintingConsecutiveFrame) {
