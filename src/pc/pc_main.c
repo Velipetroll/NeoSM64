@@ -1,5 +1,6 @@
 #include <stdlib.h>
 #include <stdio.h>
+#include <math.h>
 
 #ifdef TARGET_WEB
 #include <emscripten.h>
@@ -138,7 +139,7 @@ void produce_one_frame(void) {
         ticks++;
     }
     if (ticks == 3 && s_accum > logic_dt) {
-        s_accum = logic_dt * 0.5;
+        s_accum = fmod(s_accum, logic_dt);
     }
 
     float alpha = (float)(s_accum / logic_dt);

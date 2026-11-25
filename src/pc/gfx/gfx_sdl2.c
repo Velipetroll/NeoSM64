@@ -344,7 +344,15 @@ static void gfx_sdl_swap_buffers_end(void) {
 }
 
 static double gfx_sdl_get_time(void) {
-    return (perf_freq > 0.0) ? ((double)SDL_GetPerformanceCounter() / perf_freq) : 0.0;
+    if (perf_freq <= 0.0) return 0.0;
+    /* When the frame limiter is active, report the phase-locked pacing tick so every frame
+     * advances the sim clock by exactly 1/target_fps -> uniform interpolation alpha. */
+    bool limited = configInterpolation &&
+                   !((configInterpFps == 0 && configWindow.vsync) || configInterpFps >= 7);
+    if (limited && frame_time_u64 != 0) {
+        return (double)frame_time_u64 / perf_freq;
+    }
+    return (double)SDL_GetPerformanceCounter() / perf_freq;
 }
 
 
