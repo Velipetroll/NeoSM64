@@ -50,6 +50,7 @@ ConfigWindow configWindow       = {
 };
 unsigned int configFiltering    = 2;          // 0=force nearest, 1=linear, 2=three-point
 unsigned int configMSAA         = 4;          // 0/1=off, 2/4/8=MSAA samples
+unsigned int configInterpFps    = 0;          // 0=VSync, 1=60, 2=75, 3=90, 4=120, 5=144, 6=240, 7=Unlimited
 bool         configInterpolation = true;      // 60+ FPS interpolation with 30Hz logic
 unsigned int configMasterVolume = MAX_VOLUME; // 0 - MAX_VOLUME
 unsigned int configMusicVolume = MAX_VOLUME;
@@ -104,6 +105,7 @@ static const struct ConfigOption options[] = {
     {.name = "vsync",                .type = CONFIG_TYPE_BOOL, .boolValue = &configWindow.vsync},
     {.name = "texture_filtering",    .type = CONFIG_TYPE_UINT, .uintValue = &configFiltering},
     {.name = "msaa",                 .type = CONFIG_TYPE_UINT, .uintValue = &configMSAA},
+    {.name = "interp_fps",           .type = CONFIG_TYPE_UINT, .uintValue = &configInterpFps},
     {.name = "interpolation",        .type = CONFIG_TYPE_BOOL, .boolValue = &configInterpolation},
     {.name = "master_volume",        .type = CONFIG_TYPE_UINT, .uintValue = &configMasterVolume},
     {.name = "music_volume",         .type = CONFIG_TYPE_UINT, .uintValue = &configMusicVolume},

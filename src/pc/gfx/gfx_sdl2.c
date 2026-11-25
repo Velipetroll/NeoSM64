@@ -262,11 +262,16 @@ static bool gfx_sdl_start_frame(void) {
 }
 
 static inline void sync_framerate_with_timer(void) {
-    if (configInterpolation && configWindow.vsync) {
-        frame_time = SDL_GetPerformanceCounter();
-        return;
+    static const double interp_fps_table[] = { 60.0, 60.0, 75.0, 90.0, 120.0, 144.0, 240.0 };
+    if (configInterpolation) {
+        if ((configInterpFps == 0 && configWindow.vsync) || configInterpFps >= 7) {
+            frame_time = SDL_GetPerformanceCounter();
+            return;
+        }
     }
-    const double target_fps = configInterpolation ? (FRAMERATE * 2.0) : (double)FRAMERATE;
+    const double target_fps = configInterpolation
+        ? interp_fps_table[(configInterpFps < 7) ? configInterpFps : 1]
+        : (double)FRAMERATE;
     const double target_period = perf_freq / target_fps;
     // calculate how long it took for the frame to render
     const double now = SDL_GetPerformanceCounter();

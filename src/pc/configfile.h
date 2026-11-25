@@ -20,6 +20,7 @@ typedef struct {
 extern ConfigWindow configWindow;
 extern unsigned int configFiltering;
 extern unsigned int configMSAA;
+extern unsigned int configInterpFps; /* 0=VSync, 1=60, 2=75, 3=90, 4=120, 5=144, 6=240, 7=Unlimited */
 extern bool         configInterpolation;
 extern unsigned int configMasterVolume;
 extern unsigned int configMusicVolume;

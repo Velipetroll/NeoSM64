@@ -135,6 +135,34 @@ static const u8 *filterChoices[] = {
     optsVideoStr[8],
 };
 
+static const u8 interpFpsLabel[] = {
+    ASCII_TO_DIALOG('F'), ASCII_TO_DIALOG('P'), ASCII_TO_DIALOG('S'), DIALOG_CHAR_SPACE,
+    ASCII_TO_DIALOG('L'), ASCII_TO_DIALOG('I'), ASCII_TO_DIALOG('M'), ASCII_TO_DIALOG('I'),
+    ASCII_TO_DIALOG('T'), DIALOG_CHAR_TERMINATOR
+};
+
+static const u8 interpFpsStr[][16] = {
+    { ASCII_TO_DIALOG('V'), ASCII_TO_DIALOG('S'), ASCII_TO_DIALOG('Y'), ASCII_TO_DIALOG('N'), ASCII_TO_DIALOG('C'), DIALOG_CHAR_TERMINATOR },
+    { ASCII_TO_DIALOG('6'), ASCII_TO_DIALOG('0'), DIALOG_CHAR_TERMINATOR },
+    { ASCII_TO_DIALOG('7'), ASCII_TO_DIALOG('5'), DIALOG_CHAR_TERMINATOR },
+    { ASCII_TO_DIALOG('9'), ASCII_TO_DIALOG('0'), DIALOG_CHAR_TERMINATOR },
+    { ASCII_TO_DIALOG('1'), ASCII_TO_DIALOG('2'), ASCII_TO_DIALOG('0'), DIALOG_CHAR_TERMINATOR },
+    { ASCII_TO_DIALOG('1'), ASCII_TO_DIALOG('4'), ASCII_TO_DIALOG('4'), DIALOG_CHAR_TERMINATOR },
+    { ASCII_TO_DIALOG('2'), ASCII_TO_DIALOG('4'), ASCII_TO_DIALOG('0'), DIALOG_CHAR_TERMINATOR },
+    { ASCII_TO_DIALOG('U'), ASCII_TO_DIALOG('N'), ASCII_TO_DIALOG('L'), ASCII_TO_DIALOG('I'), ASCII_TO_DIALOG('M'), ASCII_TO_DIALOG('I'), ASCII_TO_DIALOG('T'), ASCII_TO_DIALOG('E'), ASCII_TO_DIALOG('D'), DIALOG_CHAR_TERMINATOR },
+};
+
+static const u8 *interpFpsChoices[] = {
+    interpFpsStr[0],
+    interpFpsStr[1],
+    interpFpsStr[2],
+    interpFpsStr[3],
+    interpFpsStr[4],
+    interpFpsStr[5],
+    interpFpsStr[6],
+    interpFpsStr[7],
+};
+
 static const u8 *vsyncChoices[] = {
     toggleStr[0],
     toggleStr[1],
@@ -260,6 +288,7 @@ static struct Option optsControls[] = {
 static struct Option optsVideo[] = {
     DEF_OPT_TOGGLE( optsVideoStr[0], &configWindow.fullscreen ),
     DEF_OPT_TOGGLE( optsVideoStr[5], &configWindow.vsync ),
+    DEF_OPT_CHOICE( interpFpsLabel,  &configInterpFps, interpFpsChoices ),
     DEF_OPT_CHOICE( optsVideoStr[1], &configFiltering, filterChoices ),
     DEF_OPT_TOGGLE( optsVideoStr[7], &configHUD ),
     DEF_OPT_BUTTON( optsVideoStr[4], optvideo_reset_window ),
