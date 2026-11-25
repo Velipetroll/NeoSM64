@@ -159,7 +159,9 @@ Gfx *geo_fade_transition(s32 sp40, struct GraphNode *sp44, UNUSED void *context)
         sPrevTitleFadeTimestamp = 0;
     } else if (sp40 == 1) {
         if (gTitleFadeCounter == 255) {
+            extern void set_warp_transition_rgb(u8 red, u8 green, u8 blue);
             graphNode->flags = (graphNode->flags & 0xFF) | 0x100;
+            set_warp_transition_rgb(255, 255, 255);
         } else {
             graphNode->flags = (graphNode->flags & 0xFF) | 0x500;
         }
