@@ -183,9 +183,11 @@ Gfx *geo_fade_transition(s32 sp40, struct GraphNode *sp44, UNUSED void *context)
         rq_set_target_mask(RQ_TARGET_BOTH);
         rq_2d_set_env_color(255, 255, 255, 255);
         if (gTitleZoomCounter >= 0x13) {
+            extern void set_warp_transition_rgb(u8 red, u8 green, u8 blue);
             gTitleFadeCounter += 0x1a;
             if (gTitleFadeCounter >= 0x100) {
                 gTitleFadeCounter = 0xFF;
+                set_warp_transition_rgb(255, 255, 255);
             }
         }
     }

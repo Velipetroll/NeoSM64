@@ -1781,7 +1781,7 @@ void gfx_render_frame_ex(float alpha) {
         }
         float cc[4];
         memcpy(cc, exec_curr->clear_col, sizeof(cc));
-        if (cc_prev && cc_alpha < 0.9999f) {
+        if (exec_curr->has_explicit_clear_mid && cc_prev && cc_alpha < 0.9999f) {
             for (int k = 0; k < 4; k++) {
                 cc[k] = cc_prev->clear_col[k] + (cc[k] - cc_prev->clear_col[k]) * cc_alpha;
             }
