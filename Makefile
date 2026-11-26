@@ -378,14 +378,6 @@ GENERATED_C_FILES := $(BUILD_DIR)/assets/mario_anim_data.c $(BUILD_DIR)/assets/d
 
 ULTRA_C_FILES := \
   alBnkfNew.c \
-  guLookAtRef.c \
-  guMtxF2L.c \
-  guNormalize.c \
-  guOrthoF.c \
-  guPerspectiveF.c \
-  guRotateF.c \
-  guScaleF.c \
-  guTranslateF.c \
   ldiv.c
 
 C_FILES := $(filter-out src/game/main.c,$(C_FILES))
@@ -949,7 +941,6 @@ $(BUILD_DIR)/lib/src/math/%.o: OPT_FLAGS := -O2
 $(BUILD_DIR)/lib/src/math/ll%.o: OPT_FLAGS :=
 $(BUILD_DIR)/lib/src/ldiv.o: OPT_FLAGS := -O2
 $(BUILD_DIR)/lib/src/string.o: OPT_FLAGS := -O2
-$(BUILD_DIR)/lib/src/gu%.o: OPT_FLAGS := -O3
 $(BUILD_DIR)/lib/src/al%.o: OPT_FLAGS := -O3
 
 ifeq ($(VERSION),eu)

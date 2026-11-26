@@ -1,3 +1,5 @@
+#include <math.h>
+#include <string.h>
 #include <ultra64.h>
 
 #include "sm64.h"
@@ -600,6 +602,31 @@ void mtxf_mul_vec3s(Mat4 mtx, Vec3s b) {
     b[2] = x * mtx[0][2] + y * mtx[1][2] + z * mtx[2][2] + mtx[3][2];
 }
 
+void mtxf_ortho(Mat4 mtx, f32 left, f32 right, f32 bottom, f32 top, f32 near, f32 far) {
+    mtxf_identity(mtx);
+    mtx[0][0] = 2.0f / (right - left);
+    mtx[1][1] = 2.0f / (top - bottom);
+    mtx[2][2] = -2.0f / (far - near);
+    mtx[3][0] = -(right + left) / (right - left);
+    mtx[3][1] = -(top + bottom) / (top - bottom);
+    mtx[3][2] = -(far + near) / (far - near);
+    mtx[3][3] = 1.0f;
+}
+
+void mtxf_perspective(Mat4 mtx, f32 fovy, f32 aspect, f32 near, f32 far) {
+    f32 yscale;
+
+    mtxf_identity(mtx);
+    fovy *= (f32) (3.14159265358979323846 / 180.0);
+    yscale = cosf(fovy / 2.0f) / sinf(fovy / 2.0f);
+    mtx[0][0] = yscale / aspect;
+    mtx[1][1] = yscale;
+    mtx[2][2] = (near + far) / (near - far);
+    mtx[2][3] = -1.0f;
+    mtx[3][2] = 2.0f * near * far / (near - far);
+    mtx[3][3] = 0.0f;
+}
+
 /**
  * Convert float matrix 'src' to fixed point matrix 'dest'.
  * The float matrix may not contain entries larger than 65536 or the console
@@ -611,9 +638,7 @@ void mtxf_mul_vec3s(Mat4 mtx, Vec3s b) {
  */
 void mtxf_to_mtx(Mtx *dest, Mat4 src) {
 #ifdef AVOID_UB
-    // Avoid type-casting which is technically UB by calling the equivalent
-    // guMtxF2L function. This helps little-endian systems, as well.
-    guMtxF2L(src, dest);
+    memcpy(dest->m, src, sizeof(Mtx));
 #else
     s32 asFixedPoint;
     register s32 i;

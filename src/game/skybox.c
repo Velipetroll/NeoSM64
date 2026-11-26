@@ -250,7 +250,7 @@ void *create_skybox_ortho_matrix(s8 player) {
     }
 
     if (mtx != NULL) {
-        guOrtho(mtx, left, right, bottom, top, 0.0f, 3.0f, 1.0f);
+        mtxf_ortho(mtx->m, left, right, bottom, top, 0.0f, 3.0f);
     } else {
     }
 

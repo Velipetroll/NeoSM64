@@ -56,6 +56,8 @@ f32 vec3f_length(Vec3f a);
 f32 vec3f_dot(Vec3f a, Vec3f b);
 void mtxf_copy(Mat4 dest, Mat4 src);
 void mtxf_identity(Mat4 mtx);
+void mtxf_ortho(Mat4 mtx, f32 left, f32 right, f32 bottom, f32 top, f32 near, f32 far);
+void mtxf_perspective(Mat4 mtx, f32 fovy, f32 aspect, f32 near, f32 far);
 void mtxf_translate(Mat4 dest, Vec3f b);
 void mtxf_lookat(Mat4 mtx, Vec3f from, Vec3f to, s16 roll);
 void mtxf_rotate_zxy_and_translate(Mat4 dest, Vec3f translate, Vec3s rotate);

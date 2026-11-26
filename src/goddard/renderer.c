@@ -1806,7 +1806,7 @@ u32 Unknown8019EC88(Gfx *dl, UNUSED s32 arg1) {
 
 /* 24D4C4 -> 24D63C; orig name: func_8019ECF4 */
 void mat4_to_mtx(Mat4f *src, Mtx *dst) {
-    guMtxF2L(*src, dst);
+    memcpy(dst->m, *src, sizeof(Mtx));
 }
 
 /* 24D63C -> 24D6E4; orig name: func_8019EE6C */
@@ -2532,12 +2532,13 @@ void gd_create_ortho_matrix(f32 l, f32 r, f32 b, f32 t, f32 n, f32 f) {
 }
 
 /* 25245C -> 25262C */
+extern void mtxf_perspective(float mtx[4][4], float fovy, float aspect, float near, float far);
+
 void gd_create_perspective_matrix(f32 fovy, f32 aspect, f32 near, f32 far) {
-    u16 perspNorm;
     sGdPerspTimer += 0.1;
     if (sGdEmitActive) {
         gd_gl33_flush_batch();
-        guPerspectiveF(sGdProjMtx, &perspNorm, fovy, aspect, near, far, 1.0f);
+        mtxf_perspective(sGdProjMtx, fovy, aspect, near, far);
         gd_gl33_mat4_ident(sGdViewMtx);
         sGdModelSP = 0;
         gd_gl33_mat4_ident(sGdModelMtxStack[0]);

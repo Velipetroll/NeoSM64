@@ -211,15 +211,13 @@ static void geo_process_master_list(struct GraphNodeMasterList *node) {
  */
 static void geo_process_ortho_projection(struct GraphNodeOrthoProjection *node) {
     if (node->node.children != NULL) {
-        Mtx *mtx = alloc_display_list(sizeof(*mtx));
         f32 left = (gCurGraphNodeRoot->x - gCurGraphNodeRoot->width) / 2.0f * node->scale;
         f32 right = (gCurGraphNodeRoot->x + gCurGraphNodeRoot->width) / 2.0f * node->scale;
         f32 top = (gCurGraphNodeRoot->y - gCurGraphNodeRoot->height) / 2.0f * node->scale;
         f32 bottom = (gCurGraphNodeRoot->y + gCurGraphNodeRoot->height) / 2.0f * node->scale;
 
-        guOrtho(mtx, left, right, bottom, top, -2.0f, 2.0f, 1.0f);
-        memcpy(sCurProjMat, mtx->m, sizeof(sCurProjMat));
-        memcpy(sCurProjMatMid, mtx->m, sizeof(sCurProjMatMid));
+        mtxf_ortho(sCurProjMat, left, right, bottom, top, -2.0f, 2.0f);
+        mtxf_copy(sCurProjMatMid, sCurProjMat);
         Mat4 id_view;
         mtxf_identity(id_view);
         rq_push_camera_pair(id_view, sCurProjMatMid, id_view, sCurProjMat);
@@ -236,9 +234,6 @@ static void geo_process_perspective(struct GraphNodePerspective *node) {
         node->fnNode.func(GEO_CONTEXT_RENDER, &node->fnNode.node, gMatStack[gMatStackIndex]);
     }
     if (node->fnNode.node.children != NULL) {
-        u16 perspNorm;
-        Mtx *mtx = alloc_display_list(sizeof(*mtx));
-        Mtx *mtxMid = alloc_display_list(sizeof(*mtxMid));
         f32 fovMid;
 
 #ifdef VERSION_EU
@@ -247,16 +242,14 @@ static void geo_process_perspective(struct GraphNodePerspective *node) {
         f32 aspect = GFX_DIMENSIONS_ASPECT_RATIO;
 #endif
 
-        guPerspective(mtx, &perspNorm, node->fov, aspect, node->near, node->far, 1.0f);
-        memcpy(sCurProjMat, mtx->m, sizeof(sCurProjMat));
+        mtxf_perspective(sCurProjMat, node->fov, aspect, node->near, node->far);
 
         if (configInterpolation && gGlobalTimer == node->prevTimestamp + 1 &&
             gGlobalTimer != gLakituState.skipCameraInterpolationTimestamp) {
             fovMid = (node->prevFov + node->fov) / 2.0f;
-            guPerspective(mtxMid, &perspNorm, fovMid, aspect, node->near, node->far, 1.0f);
-            memcpy(sCurProjMatMid, mtxMid->m, sizeof(sCurProjMatMid));
+            mtxf_perspective(sCurProjMatMid, fovMid, aspect, node->near, node->far);
         } else {
-            memcpy(sCurProjMatMid, sCurProjMat, sizeof(sCurProjMatMid));
+            mtxf_copy(sCurProjMatMid, sCurProjMat);
         }
         node->prevFov = node->fov;
         node->prevTimestamp = configInterpolation ? gGlobalTimer : 0;
