@@ -17,6 +17,13 @@
 #include "gfx.h"
 #include "../platform.h"
 
+#ifdef EXTERNAL_DATA
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_PNG
+#include "stb/stb_image.h"
+#include "../fs/fs.h"
+#endif
+
 /* ============================================================================
  * 1. OpenGL 3.3 Core Function Loader & Internal State Declarations
  * ============================================================================ */
@@ -551,6 +558,7 @@ struct GPUTexture {
     uint8_t cms;
     uint8_t cmt;
     bool linear_filter;
+    bool is_hd;
     GLenum cur_gl_min_filter;
     GLenum cur_gl_mag_filter;
 };
@@ -1095,7 +1103,10 @@ void r_set_msaa(uint32_t samples) {
 }
 
 static GLenum desired_gl_mag_filter(const GPUTexture *tex) {
-    return (tex && r_state.filter_mode == 1 && tex->linear_filter) ? GL_LINEAR : GL_NEAREST;
+    if (!tex || !tex->linear_filter) return GL_NEAREST;
+    if (r_state.filter_mode == 1) return GL_LINEAR;
+    if (r_state.filter_mode == 2 && tex->is_hd) return GL_LINEAR;
+    return GL_NEAREST;
 }
 
 static GLenum desired_gl_min_filter(const GPUTexture *tex) {
@@ -1123,11 +1134,19 @@ static void bind_texture_with_filter(GPUTexture *tex) {
 }
 
 static uint32_t apply_filter_shader_opt(uint32_t sid, const GPUTexture *tex) {
-    if (r_state.filter_mode == 2 && tex && tex->linear_filter) {
+    if (r_state.filter_mode == 2 && tex && tex->linear_filter && !tex->is_hd) {
         sid |= GL33_OPT_THREE_POINT;
     }
     return sid;
 }
+
+#ifdef EXTERNAL_DATA
+static bool is_external_tex_name(const uint8_t *src) {
+    return (memcmp(src, "actors/", 7) == 0 ||
+            memcmp(src, "levels/", 7) == 0 ||
+            memcmp(src, "textures/", 9) == 0);
+}
+#endif
 
 GPUTexture *r_upload_texture_n64(const void *data, uint8_t fmt, uint8_t siz,
                                  uint32_t width, uint32_t height,
@@ -1135,12 +1154,56 @@ GPUTexture *r_upload_texture_n64(const void *data, uint8_t fmt, uint8_t siz,
                                  bool linear_filter) {
     if (!data || width == 0 || height == 0) return NULL;
 
+    const uint8_t *src = (const uint8_t *)data;
+    const uint8_t *pal = (const uint8_t *)palette;
+
+#ifdef EXTERNAL_DATA
+    if (is_external_tex_name(src)) {
+        char vpath[512];
+        snprintf(vpath, sizeof(vpath), "gfx/%s.png", (const char *)src);
+        uint64_t fsize = 0;
+        void *fbuf = fs_load_file(vpath, &fsize);
+        if (fbuf && fsize > 0) {
+            int pw = 0, ph = 0, ch = 0;
+            unsigned char *img = stbi_load_from_memory((const stbi_uc *)fbuf, (int)fsize, &pw, &ph, &ch, 4);
+            free(fbuf);
+            if (img && pw > 0 && ph > 0) {
+                GPUTexture *tex = (GPUTexture *)calloc(1, sizeof(GPUTexture));
+                tex->width = width;
+                tex->height = height;
+                tex->cms = cms;
+                tex->cmt = cmt;
+                tex->linear_filter = linear_filter;
+                tex->is_hd = ((uint32_t)pw > width || (uint32_t)ph > height);
+
+                glGenTextures(1, &tex->gl_tex);
+                glBindTexture(GL_TEXTURE_2D, tex->gl_tex);
+                r_state.bound_tex0 = tex->gl_tex;
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, pw, ph, 0, GL_RGBA, GL_UNSIGNED_BYTE, img);
+                GLenum min_filt = desired_gl_min_filter(tex);
+                GLenum mag_filt = desired_gl_mag_filter(tex);
+                tex->cur_gl_min_filter = min_filt;
+                tex->cur_gl_mag_filter = mag_filt;
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_filt);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag_filt);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap_mode_to_gl(cms));
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap_mode_to_gl(cmt));
+                stbi_image_free(img);
+                return tex;
+            }
+            if (img) stbi_image_free(img);
+        } else {
+            if (fbuf) free(fbuf);
+            fprintf(stderr, "gl33: missing external texture '%s'\n", vpath);
+        }
+    }
+#endif
+
     size_t texels = (size_t)width * height;
     uint8_t *rgba = (uint8_t *)malloc(texels * 4);
     if (!rgba) return NULL;
-
-    const uint8_t *src = (const uint8_t *)data;
-    const uint8_t *pal = (const uint8_t *)palette;
 
     if (fmt == G_IM_FMT_RGBA && siz == G_IM_SIZ_16b) {
         for (size_t i = 0; i < texels; i++) {
