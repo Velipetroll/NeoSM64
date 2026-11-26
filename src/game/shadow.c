@@ -494,8 +494,8 @@ void add_shadow_to_display_list(Gfx *displayListHead, Vtx *verts, s8 shadowVerte
         rv->color_or_normal[1] = sv->cn[1] / 255.0f;
         rv->color_or_normal[2] = sv->cn[2] / 255.0f;
         rv->color_or_normal[3] = sv->cn[3] / 255.0f;
-        rv->uv[0] = (float)(sv->tc[0] >> 5);
-        rv->uv[1] = (float)(sv->tc[1] >> 5);
+        rv->uv[0] = (float)sv->tc[0] / 32.0f + 0.5f;
+        rv->uv[1] = (float)sv->tc[1] / 32.0f + 0.5f;
     }
 }
 

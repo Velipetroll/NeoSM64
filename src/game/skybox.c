@@ -297,10 +297,10 @@ Gfx *init_skybox_display_list(s8 player, s8 background, s8 colorIndex) {
             float ny1 = 2.0f * ((y - SKYBOX_TILE_HEIGHT) - bottom) / (top - bottom) - 1.0f;
 
             RenderVertex v[4] = {
-                {{nx0, ny0, 0.0f}, {r, g, b, 1.0f}, {0.0f,  0.0f}},
-                {{nx0, ny1, 0.0f}, {r, g, b, 1.0f}, {0.0f,  31.0f}},
-                {{nx1, ny1, 0.0f}, {r, g, b, 1.0f}, {31.0f, 31.0f}},
-                {{nx1, ny0, 0.0f}, {r, g, b, 1.0f}, {31.0f, 0.0f}},
+                {{nx0, ny0, 0.0f}, {r, g, b, 1.0f}, { 0.5f,  0.5f}},
+                {{nx0, ny1, 0.0f}, {r, g, b, 1.0f}, { 0.5f, 31.5f}},
+                {{nx1, ny1, 0.0f}, {r, g, b, 1.0f}, {31.5f, 31.5f}},
+                {{nx1, ny0, 0.0f}, {r, g, b, 1.0f}, {31.5f,  0.5f}},
             };
             RenderVertex tris[6] = { v[0], v[1], v[2], v[0], v[2], v[3] };
             rq_push_dynamic_tris_layered(tris, 6, &mat, NULL,

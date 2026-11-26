@@ -157,8 +157,8 @@ Gfx *geo_exec_flying_carpet_create(s32 callContext, struct GraphNode *node, UNUS
             rv_pool[n].color_or_normal[1] = 1.0f;
             rv_pool[n].color_or_normal[2] = 0.0f;
             rv_pool[n].color_or_normal[3] = 1.0f;
-            rv_pool[n].uv[0] = (float)(tx >> 5);
-            rv_pool[n].uv[1] = (float)(ty >> 5);
+            rv_pool[n].uv[0] = (float)tx / 32.0f + 0.5f;
+            rv_pool[n].uv[1] = (float)ty / 32.0f + 0.5f;
         }
         for (int i = 0; i < 36; i++) {
             tris[i]      = rv_pool[half_idx[i]];

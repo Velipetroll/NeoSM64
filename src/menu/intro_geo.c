@@ -214,12 +214,12 @@ static void intro_backdrop_one_image_gl33(s32 index, s8 *backgroundTable) {
         float y_top = ((tile_y + 80.0f - i * 20.0f) / 120.0f) - 1.0f;
         float y_bot = ((tile_y + 60.0f - i * 20.0f) / 120.0f) - 1.0f;
         RenderVertex quad[6] = {
-            {{x0, y_bot, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, { 0.0f, 19.0f}},
-            {{x1, y_bot, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {79.0f, 19.0f}},
-            {{x1, y_top, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {79.0f,  0.0f}},
-            {{x0, y_bot, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, { 0.0f, 19.0f}},
-            {{x1, y_top, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {79.0f,  0.0f}},
-            {{x0, y_top, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, { 0.0f,  0.0f}},
+            {{x0, y_bot, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, { 0.5f, 19.5f}},
+            {{x1, y_bot, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {79.5f, 19.5f}},
+            {{x1, y_top, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {79.5f,  0.5f}},
+            {{x0, y_bot, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, { 0.5f, 19.5f}},
+            {{x1, y_top, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {79.5f,  0.5f}},
+            {{x0, y_top, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, { 0.5f,  0.5f}},
         };
         rq_push_dynamic_tris_layered(quad, 6, &mat, NULL,
                                      segmented_to_virtual((void *)vIntroBgTable[i]),

@@ -551,9 +551,9 @@ Gfx *envfx_update_bubble_particles(s32 mode, UNUSED Vec3s marioPos, Vec3s camFro
     mat.other_mode_l = Z_UPD | CVG_X_ALPHA;
 
     const float uvs[3][2] = {
-        { gBubbleTempVtx[0].tc[0] / 32.0f, gBubbleTempVtx[0].tc[1] / 32.0f },
-        { gBubbleTempVtx[1].tc[0] / 32.0f, gBubbleTempVtx[1].tc[1] / 32.0f },
-        { gBubbleTempVtx[2].tc[0] / 32.0f, gBubbleTempVtx[2].tc[1] / 32.0f },
+        { gBubbleTempVtx[0].tc[0] / 32.0f + 0.5f, gBubbleTempVtx[0].tc[1] / 32.0f + 0.5f },
+        { gBubbleTempVtx[1].tc[0] / 32.0f + 0.5f, gBubbleTempVtx[1].tc[1] / 32.0f + 0.5f },
+        { gBubbleTempVtx[2].tc[0] / 32.0f + 0.5f, gBubbleTempVtx[2].tc[1] / 32.0f + 0.5f },
     };
 
     for (i = 0; i < sBubbleParticleMaxCount; i += 5) {

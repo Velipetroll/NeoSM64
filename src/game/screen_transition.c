@@ -202,8 +202,8 @@ static void vtx_to_render_vert(const Vtx *v, RenderVertex *rv) {
     rv->color_or_normal[1] = v->v.cn[1] / 255.0f;
     rv->color_or_normal[2] = v->v.cn[2] / 255.0f;
     rv->color_or_normal[3] = v->v.cn[3] / 255.0f;
-    rv->uv[0] = v->n.tc[0] / 32.0f;
-    rv->uv[1] = v->n.tc[1] / 32.0f;
+    rv->uv[0] = v->n.tc[0] / 32.0f + 0.5f;
+    rv->uv[1] = v->n.tc[1] / 32.0f + 0.5f;
 }
 
 static void push_indexed_verts_2d(const Vtx *verts, const u8 *indices, size_t tri_count,

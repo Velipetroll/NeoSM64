@@ -510,17 +510,17 @@ Gfx *envfx_update_snow(s32 snowMode, Vec3s marioPos, Vec3s camFrom, Vec3s camTo)
                 rv[0].pos[0] = (float)(p->xPos + vertex1.x);
                 rv[0].pos[1] = (float)(p->yPos + vertex1.y);
                 rv[0].pos[2] = (float)(p->zPos + vertex1.z);
-                rv[0].uv[0] = 0.0f; rv[0].uv[1] = 0.0f;
+                rv[0].uv[0] = 0.5f; rv[0].uv[1] = 0.5f;
 
                 rv[1].pos[0] = (float)(p->xPos + vertex2.x);
                 rv[1].pos[1] = (float)(p->yPos + vertex2.y);
                 rv[1].pos[2] = (float)(p->zPos + vertex2.z);
-                rv[1].uv[0] = 0.0f; rv[1].uv[1] = 15.0f;
+                rv[1].uv[0] = 0.5f; rv[1].uv[1] = 15.5f;
 
                 rv[2].pos[0] = (float)(p->xPos + vertex3.x);
                 rv[2].pos[1] = (float)(p->yPos + vertex3.y);
                 rv[2].pos[2] = (float)(p->zPos + vertex3.z);
-                rv[2].uv[0] = 15.0f; rv[2].uv[1] = 0.0f;
+                rv[2].uv[0] = 15.5f; rv[2].uv[1] = 0.5f;
 
                 for (int c = 0; c < 3; c++) {
                     rv[c].color_or_normal[0] = 1.0f;

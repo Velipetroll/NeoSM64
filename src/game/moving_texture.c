@@ -418,8 +418,8 @@ static void movtex_fill_quad_vtx(RenderVertex *v, s16 x, s16 y, s16 z,
         v->color_or_normal[2] = 1.0f;
     }
     v->color_or_normal[3] = alpha / 255.0f;
-    v->uv[0] = (float)s / 32.0f;
-    v->uv[1] = (float)t / 32.0f;
+    v->uv[0] = (float)s / 32.0f + 0.5f;
+    v->uv[1] = (float)t / 32.0f + 0.5f;
 }
 
 static void movtex_draw_quad_gl33(s16 y, struct MovtexQuad *quad, bool is_ia, Mat4 mtx) {
@@ -823,8 +823,8 @@ static void movtex_draw_list_gl33(s16 *movtexVerts, struct MovtexObject *movtexL
         vpool[i].color_or_normal[1] = g;
         vpool[i].color_or_normal[2] = b;
         vpool[i].color_or_normal[3] = a;
-        vpool[i].uv[0] = (float)s / 32.0f;
-        vpool[i].uv[1] = (float)t / 32.0f;
+        vpool[i].uv[0] = (float)s / 32.0f + 0.5f;
+        vpool[i].uv[1] = (float)t / 32.0f + 0.5f;
     }
 
     RenderVertex tris[192];
