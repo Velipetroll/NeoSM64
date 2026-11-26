@@ -1016,7 +1016,15 @@ static void tex_cache_clear_all(void) {
     }
 }
 
+#ifdef EXTERNAL_DATA
+static void bg_precache_shutdown(void);
+static void bg_precache_pump_uploads(void);
+#endif
+
 void r_shutdown(void) {
+#ifdef EXTERNAL_DATA
+    bg_precache_shutdown();
+#endif
     tex_cache_clear_all();
     destroy_msaa_fbo();
     gl33_shaders_shutdown();
@@ -1085,6 +1093,9 @@ void r_end_frame(void) {
         glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)r_state.target_fbo);
         r_state.bound_fbo = (GLuint)r_state.target_fbo;
     }
+#ifdef EXTERNAL_DATA
+    bg_precache_pump_uploads();
+#endif
 }
 
 void r_set_camera(const float view[4][4], const float proj[4][4]) {
@@ -1182,6 +1193,15 @@ static uint32_t apply_filter_shader_opt(uint32_t sid, const GPUTexture *tex) {
 }
 
 #ifdef EXTERNAL_DATA
+static pthread_mutex_t s_fs_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void *fs_load_file_locked(const char *vpath, uint64_t *outsize) {
+    pthread_mutex_lock(&s_fs_mutex);
+    void *buf = fs_load_file(vpath, outsize);
+    pthread_mutex_unlock(&s_fs_mutex);
+    return buf;
+}
+
 static bool is_external_tex_name(const uint8_t *src) {
     return (memcmp(src, "actors/", 7) == 0 ||
             memcmp(src, "levels/", 7) == 0 ||
@@ -1214,7 +1234,7 @@ GPUTexture *r_upload_texture_n64(const void *data, uint8_t fmt, uint8_t siz,
         char vpath[512];
         snprintf(vpath, sizeof(vpath), "gfx/%s.png", (const char *)src);
         uint64_t fsize = 0;
-        void *fbuf = fs_load_file(vpath, &fsize);
+        void *fbuf = fs_load_file_locked(vpath, &fsize);
         if (fbuf && fsize > 0) {
             int pw = 0, ph = 0, ch = 0;
             unsigned char *img = stbi_load_from_memory((const stbi_uc *)fbuf, (int)fsize, &pw, &ph, &ch, 4);
@@ -1398,6 +1418,8 @@ typedef struct {
     unsigned char *rgba;
     int pw;
     int ph;
+    uint8_t priority;
+    volatile int state; /* 0=pending, 1=failed, 2=decoded ready, 3=uploaded */
 } PngDecodeJob;
 
 typedef struct {
@@ -1445,7 +1467,7 @@ static void decode_and_upload_png_batch(PngDecodeJob *jobs, uint32_t count) {
     for (uint32_t i = 0; i < count; i++) {
         char vpath[512];
         snprintf(vpath, sizeof(vpath), "gfx/%s.png", (const char *)jobs[i].data);
-        jobs[i].file_buf = fs_load_file(vpath, &jobs[i].file_size);
+        jobs[i].file_buf = fs_load_file_locked(vpath, &jobs[i].file_size);
         if (jobs[i].file_buf && jobs[i].file_size > 0) {
             valid_count++;
         } else {
@@ -1575,14 +1597,192 @@ static void predecode_static_mesh_textures(const StaticMesh *mesh) {
     }
     free(jobs);
 }
+
+typedef struct {
+    PngDecodeJob *jobs;
+    uint32_t count;
+    volatile uint32_t next_decode;
+    uint32_t next_upload;
+    volatile uint32_t ready_pending;
+    volatile int stop;
+    volatile int active;
+    pthread_t threads[4];
+    uint32_t thread_count;
+} BgPrecacheState;
+
+static BgPrecacheState s_bg_precache;
+
+static uint8_t external_tex_priority(const char *name) {
+    if (strncmp(name, "levels/intro/", 13) == 0 ||
+        strncmp(name, "levels/menu/", 12) == 0 ||
+        strncmp(name, "textures/title_screen_bg/", 25) == 0 ||
+        strncmp(name, "textures/intro_raw/", 19) == 0 ||
+        strncmp(name, "textures/segment2/", 18) == 0) {
+        return 0; /* Highest: title screen, Mario head backdrop, file select, HUD/font */
+    }
+    if (strncmp(name, "actors/mario/", 13) == 0 ||
+        strncmp(name, "actors/mario_cap/", 17) == 0 ||
+        strncmp(name, "actors/star/", 12) == 0 ||
+        strncmp(name, "actors/coin/", 12) == 0 ||
+        strncmp(name, "levels/castle_grounds/", 22) == 0 ||
+        strncmp(name, "textures/outside/", 17) == 0) {
+        return 1; /* Medium: Castle Grounds & Mario */
+    }
+    return 2; /* Background: all remaining levels & actors */
+}
+
+static int cmp_png_job_priority(const void *a, const void *b) {
+    const PngDecodeJob *ja = (const PngDecodeJob *)a;
+    const PngDecodeJob *jb = (const PngDecodeJob *)b;
+    return (int)ja->priority - (int)jb->priority;
+}
+
+static void *bg_precache_worker(void *arg) {
+    (void)arg;
+    for (;;) {
+        if (s_bg_precache.stop) break;
+        while (!s_bg_precache.stop && __sync_fetch_and_add(&s_bg_precache.ready_pending, 0u) >= 24u) {
+            SDL_Delay(2);
+        }
+        if (s_bg_precache.stop) break;
+
+        uint32_t idx = __sync_fetch_and_add(&s_bg_precache.next_decode, 1u);
+        if (idx >= s_bg_precache.count) break;
+
+        PngDecodeJob *j = &s_bg_precache.jobs[idx];
+        char vpath[512];
+        snprintf(vpath, sizeof(vpath), "gfx/%s.png", (const char *)j->data);
+        uint64_t fsize = 0;
+        void *fbuf = fs_load_file_locked(vpath, &fsize);
+        if (fbuf && fsize > 0) {
+            int ch = 0;
+            unsigned char *img = stbi_load_from_memory((const stbi_uc *)fbuf, (int)fsize,
+                                                       &j->pw, &j->ph, &ch, 4);
+            free(fbuf);
+            if (img && j->pw > 0 && j->ph > 0) {
+                j->rgba = img;
+                __sync_fetch_and_add(&s_bg_precache.ready_pending, 1u);
+                __sync_synchronize();
+                j->state = 2;
+                continue;
+            }
+            if (img) stbi_image_free(img);
+        } else if (fbuf) {
+            free(fbuf);
+        }
+        __sync_synchronize();
+        j->state = 1;
+    }
+    return NULL;
+}
+
+static void bg_precache_finish(void) {
+    for (uint32_t t = 0; t < s_bg_precache.thread_count; t++) {
+        pthread_join(s_bg_precache.threads[t], NULL);
+    }
+    s_bg_precache.thread_count = 0;
+    if (s_bg_precache.jobs) {
+        for (uint32_t i = 0; i < s_bg_precache.count; i++) {
+            if (s_bg_precache.jobs[i].rgba) {
+                stbi_image_free(s_bg_precache.jobs[i].rgba);
+                s_bg_precache.jobs[i].rgba = NULL;
+            }
+        }
+        free(s_bg_precache.jobs);
+        s_bg_precache.jobs = NULL;
+    }
+    s_bg_precache.count = 0;
+    s_bg_precache.next_decode = 0;
+    s_bg_precache.next_upload = 0;
+    s_bg_precache.ready_pending = 0;
+    s_bg_precache.active = 0;
+}
+
+static void bg_precache_shutdown(void) {
+    if (!s_bg_precache.active && !s_bg_precache.jobs) return;
+    s_bg_precache.stop = 1;
+    __sync_synchronize();
+    bg_precache_finish();
+}
+
+static void bg_precache_pump_uploads(void) {
+    if (!s_bg_precache.active) return;
+
+    Uint64 start_ticks = SDL_GetPerformanceCounter();
+    double freq = (double)SDL_GetPerformanceFrequency();
+    Uint64 max_ticks = (Uint64)(freq * 0.0015); /* <= 1.5 ms GPU upload budget per frame */
+    uint32_t uploaded = 0;
+
+    while (s_bg_precache.next_upload < s_bg_precache.count) {
+        PngDecodeJob *j = &s_bg_precache.jobs[s_bg_precache.next_upload];
+        int st = j->state;
+        __sync_synchronize();
+        if (st == 0) break; /* Still decoding on worker thread */
+
+        s_bg_precache.next_upload++;
+        if (st == 2 && j->rgba && j->pw > 0 && j->ph > 0) {
+            if (!tex_cache_contains(j->bucket, j->data, j->pal, j->fmt, j->siz,
+                                    j->width, j->height, j->cms, j->cmt, j->linear_filter)) {
+                GPUTexture *tex = (GPUTexture *)calloc(1, sizeof(GPUTexture));
+                tex->width = j->width;
+                tex->height = j->height;
+                tex->cms = j->cms;
+                tex->cmt = j->cmt;
+                tex->linear_filter = j->linear_filter;
+                tex->is_hd = ((uint32_t)j->pw > j->width || (uint32_t)j->ph > j->height);
+                tex->ref_count = 1;
+                tex->key_data = j->data;
+                tex->key_pal = j->pal;
+                tex->key_fmt = j->fmt;
+                tex->key_siz = j->siz;
+                tex->cache_bucket = j->bucket;
+                tex->cache_next = s_tex_cache[j->bucket];
+                s_tex_cache[j->bucket] = tex;
+
+                glGenTextures(1, &tex->gl_tex);
+                glBindTexture(GL_TEXTURE_2D, tex->gl_tex);
+                r_state.bound_tex0 = tex->gl_tex;
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, j->pw, j->ph, 0, GL_RGBA, GL_UNSIGNED_BYTE, j->rgba);
+                GLenum min_filt = desired_gl_min_filter(tex);
+                GLenum mag_filt = desired_gl_mag_filter(tex);
+                tex->cur_gl_min_filter = min_filt;
+                tex->cur_gl_mag_filter = mag_filt;
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_filt);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag_filt);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap_mode_to_gl(j->cms));
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap_mode_to_gl(j->cmt));
+                uploaded++;
+            }
+            stbi_image_free(j->rgba);
+            j->rgba = NULL;
+            j->state = 3;
+            __sync_fetch_and_sub(&s_bg_precache.ready_pending, 1u);
+
+            if (uploaded >= 4u || (SDL_GetPerformanceCounter() - start_ticks) >= max_ticks) {
+                break;
+            }
+        }
+    }
+
+    if (s_bg_precache.next_upload >= s_bg_precache.count) {
+        uint32_t total = s_bg_precache.count;
+        bg_precache_finish();
+        fprintf(stdout, "gl33: background streaming precache finished (%u textures)\n", total);
+        fflush(stdout);
+    }
+}
 #endif
 
 void r_precache_external_textures(void) {
 #ifdef EXTERNAL_DATA
-    enum { BATCH_MAX = 64 };
-    PngDecodeJob batch[BATCH_MAX];
-    uint32_t batch_count = 0;
-    uint32_t total_precached = 0;
+    if (s_bg_precache.active) return;
+
+    uint32_t cap = 1024;
+    PngDecodeJob *jobs = (PngDecodeJob *)calloc(cap, sizeof(PngDecodeJob));
+    if (!jobs) return;
+    uint32_t count = 0;
 
     for (uint32_t m_idx = 0; m_idx < gPrebakedMeshCount; m_idx++) {
         const StaticMesh *mesh = &gPrebakedMeshes[m_idx].mesh;
@@ -1598,41 +1798,66 @@ void r_precache_external_textures(void) {
                 continue;
             }
             bool dup = false;
-            for (uint32_t k = 0; k < batch_count; k++) {
-                if (batch[k].bucket == bucket && batch[k].data == m->tex_addr && batch[k].pal == m->pal_addr &&
-                    batch[k].fmt == m->tex_fmt && batch[k].siz == m->tex_siz &&
-                    batch[k].width == m->tex_width && batch[k].height == m->tex_height &&
-                    batch[k].cms == m->tex_cms && batch[k].cmt == m->tex_cmt &&
-                    batch[k].linear_filter == linear) {
+            for (uint32_t k = 0; k < count; k++) {
+                if (jobs[k].bucket == bucket && jobs[k].data == m->tex_addr && jobs[k].pal == m->pal_addr &&
+                    jobs[k].fmt == m->tex_fmt && jobs[k].siz == m->tex_siz &&
+                    jobs[k].width == m->tex_width && jobs[k].height == m->tex_height &&
+                    jobs[k].cms == m->tex_cms && jobs[k].cmt == m->tex_cmt &&
+                    jobs[k].linear_filter == linear) {
                     dup = true;
                     break;
                 }
             }
             if (dup) continue;
-            memset(&batch[batch_count], 0, sizeof(PngDecodeJob));
-            batch[batch_count].data = m->tex_addr;
-            batch[batch_count].pal = m->pal_addr;
-            batch[batch_count].fmt = m->tex_fmt;
-            batch[batch_count].siz = m->tex_siz;
-            batch[batch_count].cms = m->tex_cms;
-            batch[batch_count].cmt = m->tex_cmt;
-            batch[batch_count].width = m->tex_width;
-            batch[batch_count].height = m->tex_height;
-            batch[batch_count].linear_filter = linear;
-            batch[batch_count].bucket = bucket;
-            batch_count++;
-            if (batch_count == BATCH_MAX) {
-                decode_and_upload_png_batch(batch, batch_count);
-                total_precached += batch_count;
-                batch_count = 0;
+            if (count >= cap) {
+                cap *= 2;
+                PngDecodeJob *grown = (PngDecodeJob *)realloc(jobs, cap * sizeof(PngDecodeJob));
+                if (!grown) break;
+                jobs = grown;
             }
+            PngDecodeJob *j = &jobs[count++];
+            memset(j, 0, sizeof(PngDecodeJob));
+            j->data = m->tex_addr;
+            j->pal = m->pal_addr;
+            j->fmt = m->tex_fmt;
+            j->siz = m->tex_siz;
+            j->cms = m->tex_cms;
+            j->cmt = m->tex_cmt;
+            j->width = m->tex_width;
+            j->height = m->tex_height;
+            j->linear_filter = linear;
+            j->bucket = bucket;
+            j->priority = external_tex_priority((const char *)m->tex_addr);
         }
     }
-    if (batch_count > 0) {
-        decode_and_upload_png_batch(batch, batch_count);
-        total_precached += batch_count;
+
+    if (count == 0) {
+        free(jobs);
+        return;
     }
-    fprintf(stdout, "gl33: precached %u external textures using multithreaded PNG decode\n", total_precached);
+
+    /* Sort by priority: 0 (title/menus/HUD) -> 1 (Mario/Castle Grounds) -> 2 (rest) */
+    qsort(jobs, count, sizeof(PngDecodeJob), cmp_png_job_priority);
+
+    memset(&s_bg_precache, 0, sizeof(s_bg_precache));
+    s_bg_precache.jobs = jobs;
+    s_bg_precache.count = count;
+    s_bg_precache.active = 1;
+
+    uint32_t num_threads = count < 4u ? count : 4u;
+    for (uint32_t t = 0; t < num_threads; t++) {
+        if (pthread_create(&s_bg_precache.threads[t], NULL, bg_precache_worker, NULL) == 0) {
+            s_bg_precache.thread_count++;
+        } else {
+            break;
+        }
+    }
+    if (s_bg_precache.thread_count == 0) {
+        bg_precache_finish();
+        return;
+    }
+    fprintf(stdout, "gl33: started async background precache (%u textures, %u worker threads)\n",
+            count, s_bg_precache.thread_count);
     fflush(stdout);
 #endif
 }
