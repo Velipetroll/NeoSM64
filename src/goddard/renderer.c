@@ -90,17 +90,17 @@ struct DynListBankInfo {
 // bss
 #ifdef VERSION_EU
 static OSMesgQueue D_801BE830; // controller msg queue
-static OSMesg D_801BE848[10];
+static UNUSED OSMesg D_801BE848[10];
 u8 EUpad1[0x40];
-static OSMesgQueue D_801BE8B0;
-static OSMesgQueue sGdDMAQueue; // @ 801BE8C8
+static UNUSED OSMesgQueue D_801BE8B0;
+static UNUSED OSMesgQueue sGdDMAQueue; // @ 801BE8C8
 // static u32 unref_801be870[16];
 // static u32 unref_801be8e0[25];
 // static u32 unref_801be948[13];
 u8 EUpad2[0x64];
-static OSMesg sGdMesgBuf[1]; // @ 801BE944
+static UNUSED OSMesg sGdMesgBuf[1]; // @ 801BE944
 u8 EUpad3[0x34];
-static OSMesg D_801BE97C; // msg buf for D_801BE8B0 queue
+static UNUSED OSMesg D_801BE97C; // msg buf for D_801BE8B0 queue
 static OSIoMesg D_801BE980;
 static struct ObjView *D_801BE994; // store if View flag 0x40 set
 
@@ -171,14 +171,14 @@ static LookAt D_801BE790[2];
 static LookAt D_801BE7D0[3];
 #ifndef VERSION_EU
 static OSMesgQueue D_801BE830; // controller msg queue
-static OSMesg D_801BE848[10];
+static UNUSED OSMesg D_801BE848[10];
 static u32 unref_801be870[16];
-static OSMesgQueue D_801BE8B0;
-static OSMesgQueue sGdDMAQueue; // @ 801BE8C8
+static UNUSED OSMesgQueue D_801BE8B0;
+static UNUSED OSMesgQueue sGdDMAQueue; // @ 801BE8C8
 static u32 unref_801be8e0[25];
-static OSMesg sGdMesgBuf[1]; // @ 801BE944
+static UNUSED OSMesg sGdMesgBuf[1]; // @ 801BE944
 static u32 unref_801be948[13];
-static OSMesg D_801BE97C; // msg buf for D_801BE8B0 queue
+static UNUSED OSMesg D_801BE97C; // msg buf for D_801BE8B0 queue
 static OSIoMesg D_801BE980;
 static struct ObjView *D_801BE994; // store if View flag 0x40 set
 #endif
@@ -1390,8 +1390,6 @@ void gdm_setup(void) {
     sUpdateYoshiScene = FALSE;
     sUpdateMarioScene = FALSE;
     sCarGdDlNum = 0;
-    osViSetSpecialFeatures(OS_VI_GAMMA_OFF);
-    osCreateMesgQueue(&sGdDMAQueue, sGdMesgBuf, ARRAY_COUNT(sGdMesgBuf));
     gd_init();
     load_shapes2();
     reset_cur_dl_indices();
@@ -1980,16 +1978,11 @@ void func_801A0070(void) {
 
 /* 24E9BC -> 24EA2C */
 void func_801A01EC(void) {
-    if (D_801BE8B0.validCount >= D_801BE8B0.msgCount) {
-        osRecvMesg(&D_801BE8B0, &D_801BE97C, OS_MESG_BLOCK);
-    }
-    osRecvMesg(&D_801BE8B0, &D_801BE97C, OS_MESG_BLOCK);
 }
 
 /* 24EA2C -> 24EA88 */
 void func_801A025C(void) {
     gGdFrameBuf ^= 1;
-    osViSwapBuffer(sScreenView2->parent->colourBufs[gGdFrameBuf]);
 }
 
 /* 24EA88 -> 24EAF4 */
@@ -2625,8 +2618,6 @@ void gd_init_controllers(void) {
     OSContPad *p1cont = &sPrevFrameCont[0]; // 1c
     u32 i;                                  // 18
 
-    osCreateMesgQueue(&D_801BE830, D_801BE848, ARRAY_COUNT(D_801BE848));
-    osSetEventMesg(OS_EVENT_SI, &D_801BE830, (OSMesg) OS_MESG_SI_COMPLETE);
     osContInit(&D_801BE830, &D_801BAEA0, D_801BAE60);
     osContStartReadData(&D_801BE830);
 

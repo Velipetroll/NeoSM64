@@ -12,6 +12,7 @@
 #include "thread6.h"
 #include "macros.h"
 #include "pc/ini.h"
+#include "pc/save_file_io.h"
 
 #define MENU_DATA_MAGIC 0x4849
 #define SAVE_FILE_MAGIC 0x4441
@@ -100,12 +101,12 @@ static s32 read_eeprom_data(void *buffer, s32 size) {
 
     if (gEepromProbe != 0) {
         s32 triesLeft = 4;
-        u32 offset = (u32)((u8 *) buffer - (u8 *) &gSaveBuffer) / 8;
+        size_t offset = (size_t)((u8 *) buffer - (u8 *) &gSaveBuffer);
 
         do {
             block_until_rumble_pak_free();
             triesLeft--;
-            status = osEepromLongRead(&gSIEventMesgQueue, offset, buffer, size);
+            status = pc_save_file_read(offset, buffer, (size_t) size);
             release_rumble_pak_control();
         } while (triesLeft > 0 && status != 0);
     }
@@ -117,19 +118,18 @@ static s32 read_eeprom_data(void *buffer, s32 size) {
  * Write data to EEPROM.
  * The EEPROM address was originally computed using the offset of the source address from gSaveBuffer.
  * Try at most 4 times, and return 0 on success. On failure, return the status returned from
- * osEepromLongWrite. Unlike read_eeprom_data, return 1 if EEPROM isn't loaded.
+ * pc_save_file_write. Unlike read_eeprom_data, return 1 if EEPROM isn't loaded.
  */
 static s32 write_eeprom_data(void *buffer, s32 size, const uintptr_t baseofs) {
     s32 status = 1;
 
     if (gEepromProbe != 0) {
         s32 triesLeft = 4;
-        u32 offset = (u32)baseofs >> 3;
 
         do {
             block_until_rumble_pak_free();
             triesLeft--;
-            status = osEepromLongWrite(&gSIEventMesgQueue, offset, buffer, size);
+            status = pc_save_file_write((size_t) baseofs, buffer, (size_t) size);
             release_rumble_pak_control();
         } while (triesLeft > 0 && status != 0);
     }

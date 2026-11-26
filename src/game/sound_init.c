@@ -20,7 +20,7 @@
 
 static Vec3f unused80339DC0;
 static OSMesgQueue sSoundMesgQueue;
-static OSMesg sSoundMesgBuf[1];
+static UNUSED OSMesg sSoundMesgBuf[1];
 static struct VblankHandler sSoundVblankHandler;
 
 static u8 D_8032C6C0 = 0;
@@ -282,13 +282,9 @@ void thread4_sound(UNUSED void *arg) {
     // Zero-out unused vector
     vec3f_copy(unused80339DC0, gVec3fZero);
 
-    osCreateMesgQueue(&sSoundMesgQueue, sSoundMesgBuf, ARRAY_COUNT(sSoundMesgBuf));
     set_vblank_handler(1, &sSoundVblankHandler, &sSoundMesgQueue, (OSMesg) 512);
 
     while (TRUE) {
-        OSMesg msg;
-
-        osRecvMesg(&sSoundMesgQueue, &msg, OS_MESG_BLOCK);
         if (gResetTimer < 25) {
             struct SPTask *spTask;
 

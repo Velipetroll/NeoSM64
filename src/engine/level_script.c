@@ -590,12 +590,10 @@ static void level_cmd_create_whirlpool(void) {
 }
 
 static void level_cmd_set_blackout(void) {
-    osViBlack(CMD_GET(u8, 2));
     sCurrentCmd = CMD_NEXT;
 }
 
 static void level_cmd_set_gamma(void) {
-    osViSetSpecialFeatures(CMD_GET(u8, 2) == 0 ? OS_VI_GAMMA_OFF : OS_VI_GAMMA_ON);
     sCurrentCmd = CMD_NEXT;
 }
 
