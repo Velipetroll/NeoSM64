@@ -316,7 +316,7 @@ void play_transition(s16 transType, s16 time, u8 red, u8 green, u8 blue) {
     // The lowest bit of transType determines if the transition is fading in or out.
     if (transType & 1) {
         set_warp_transition_rgb(red, green, blue);
-    } else {
+    } else if (transType < 8) {
         red = gWarpTransRed, green = gWarpTransGreen, blue = gWarpTransBlue;
     }
 
