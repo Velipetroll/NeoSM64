@@ -561,7 +561,30 @@ struct GPUTexture {
     bool is_hd;
     GLenum cur_gl_min_filter;
     GLenum cur_gl_mag_filter;
+    uint32_t ref_count;
+    const void *key_data;
+    const void *key_pal;
+    uint8_t key_fmt;
+    uint8_t key_siz;
+    uint32_t cache_bucket;
+    struct GPUTexture *cache_next;
 };
+
+#define GL33_TEX_CACHE_BUCKETS 4096u
+static GPUTexture *s_tex_cache[GL33_TEX_CACHE_BUCKETS];
+
+static uint32_t tex_cache_hash(const void *data, const void *pal,
+                               uint8_t fmt, uint8_t siz,
+                               uint32_t w, uint32_t h,
+                               uint8_t cms, uint8_t cmt, bool linear) {
+    uint64_t k = (uint64_t)(uintptr_t)data ^ ((uint64_t)(uintptr_t)pal * 0x9e3779b97f4a7c15ULL);
+    k ^= ((uint64_t)w << 32) | (uint64_t)h;
+    k ^= ((uint64_t)fmt << 24) | ((uint64_t)siz << 16) | ((uint64_t)cms << 8) | (uint64_t)cmt | ((uint64_t)linear << 31);
+    k ^= k >> 33;
+    k *= 0xff51afd7ed558ccdULL;
+    k ^= k >> 33;
+    return (uint32_t)(k & (GL33_TEX_CACHE_BUCKETS - 1u));
+}
 
 typedef struct {
     uint32_t index_offset;
@@ -976,7 +999,24 @@ void r_init(uint32_t width, uint32_t height) {
     gl33_shaders_init();
 }
 
+static void tex_cache_clear_all(void) {
+    for (uint32_t b = 0; b < GL33_TEX_CACHE_BUCKETS; b++) {
+        GPUTexture *cur = s_tex_cache[b];
+        while (cur) {
+            GPUTexture *next = cur->cache_next;
+            if (cur->gl_tex) {
+                if (r_state.bound_tex0 == cur->gl_tex) r_state.bound_tex0 = 0;
+                glDeleteTextures(1, &cur->gl_tex);
+            }
+            free(cur);
+            cur = next;
+        }
+        s_tex_cache[b] = NULL;
+    }
+}
+
 void r_shutdown(void) {
+    tex_cache_clear_all();
     destroy_msaa_fbo();
     gl33_shaders_shutdown();
     if (r_state.dyn_vbo) { glDeleteBuffers(1, &r_state.dyn_vbo); r_state.dyn_vbo = 0; }
@@ -1154,6 +1194,17 @@ GPUTexture *r_upload_texture_n64(const void *data, uint8_t fmt, uint8_t siz,
                                  bool linear_filter) {
     if (!data || width == 0 || height == 0) return NULL;
 
+    uint32_t bucket = tex_cache_hash(data, palette, fmt, siz, width, height, cms, cmt, linear_filter);
+    for (GPUTexture *c = s_tex_cache[bucket]; c != NULL; c = c->cache_next) {
+        if (c->key_data == data && c->key_pal == palette &&
+            c->key_fmt == fmt && c->key_siz == siz &&
+            c->width == width && c->height == height &&
+            c->cms == cms && c->cmt == cmt && c->linear_filter == linear_filter) {
+            c->ref_count++;
+            return c;
+        }
+    }
+
     const uint8_t *src = (const uint8_t *)data;
     const uint8_t *pal = (const uint8_t *)palette;
 
@@ -1175,6 +1226,14 @@ GPUTexture *r_upload_texture_n64(const void *data, uint8_t fmt, uint8_t siz,
                 tex->cmt = cmt;
                 tex->linear_filter = linear_filter;
                 tex->is_hd = ((uint32_t)pw > width || (uint32_t)ph > height);
+                tex->ref_count = 1;
+                tex->key_data = data;
+                tex->key_pal = palette;
+                tex->key_fmt = fmt;
+                tex->key_siz = siz;
+                tex->cache_bucket = bucket;
+                tex->cache_next = s_tex_cache[bucket];
+                s_tex_cache[bucket] = tex;
 
                 glGenTextures(1, &tex->gl_tex);
                 glBindTexture(GL_TEXTURE_2D, tex->gl_tex);
@@ -1272,6 +1331,14 @@ GPUTexture *r_upload_texture_n64(const void *data, uint8_t fmt, uint8_t siz,
     tex->cms = cms;
     tex->cmt = cmt;
     tex->linear_filter = linear_filter;
+    tex->ref_count = 1;
+    tex->key_data = data;
+    tex->key_pal = palette;
+    tex->key_fmt = fmt;
+    tex->key_siz = siz;
+    tex->cache_bucket = bucket;
+    tex->cache_next = s_tex_cache[bucket];
+    s_tex_cache[bucket] = tex;
 
     glGenTextures(1, &tex->gl_tex);
     glBindTexture(GL_TEXTURE_2D, tex->gl_tex);
@@ -1294,6 +1361,18 @@ GPUTexture *r_upload_texture_n64(const void *data, uint8_t fmt, uint8_t siz,
 
 void r_free_texture(GPUTexture *tex) {
     if (!tex) return;
+    if (tex->ref_count > 1) {
+        tex->ref_count--;
+        return;
+    }
+    GPUTexture **pp = &s_tex_cache[tex->cache_bucket];
+    while (*pp) {
+        if (*pp == tex) {
+            *pp = tex->cache_next;
+            break;
+        }
+        pp = &(*pp)->cache_next;
+    }
     if (tex->gl_tex) {
         if (r_state.bound_tex0 == tex->gl_tex) r_state.bound_tex0 = 0;
         glDeleteTextures(1, &tex->gl_tex);
