@@ -53,22 +53,6 @@ u8 set_transition_color_fade_alpha(s8 fadeType, s8 fadeTimer, u8 transTime) {
     return set_transition_color_fade_alpha_interp(fadeType, fadeTimer, 1.0f, transTime);
 }
 
-Vtx *vertex_transition_color(struct WarpTransitionData *transData, u8 alpha) {
-    Vtx *verts = alloc_display_list(4 * sizeof(*verts));
-    u8 r = transData->red;
-    u8 g = transData->green;
-    u8 b = transData->blue;
-
-    if (verts != NULL) {
-        make_vertex(verts, 0, GFX_DIMENSIONS_FROM_LEFT_EDGE(0), 0, -1, 0, 0, r, g, b, alpha);
-        make_vertex(verts, 1, GFX_DIMENSIONS_FROM_RIGHT_EDGE(0), 0, -1, 0, 0, r, g, b, alpha);
-        make_vertex(verts, 2, GFX_DIMENSIONS_FROM_RIGHT_EDGE(0), SCREEN_HEIGHT, -1, 0, 0, r, g, b, alpha);
-        make_vertex(verts, 3, GFX_DIMENSIONS_FROM_LEFT_EDGE(0), SCREEN_HEIGHT, -1, 0, 0, r, g, b, alpha);
-    } else {
-    }
-    return verts;
-}
-
 s32 dl_transition_color_ex(s8 fadeTimer, u8 transTime, struct WarpTransitionData *transData, u8 alphaMid, u8 alphaCurr) {
     float x_left = GFX_DIMENSIONS_FROM_LEFT_EDGE(0);
     float x_right = GFX_DIMENSIONS_FROM_RIGHT_EDGE(0);

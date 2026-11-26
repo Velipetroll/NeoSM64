@@ -88,8 +88,6 @@ f32 gCurAnimTranslationMultiplier;
 u16 *gCurrAnimAttribute;
 s16 *gCurAnimData;
 
-struct AllocOnlyPool *gDisplayListHeap;
-
 struct RenderModeContainer {
     u32 modes[8];
 };
@@ -1436,16 +1434,14 @@ void geo_process_root(struct GraphNodeRoot *node, Vp *b, Vp *c, s32 clearColor) 
     UNUSED s32 unused;
 
     if (node->node.flags & GRAPH_RENDER_ACTIVE) {
-        Vp *viewport = alloc_display_list(sizeof(*viewport));
+        Vp viewport;
         static Vp sPrevViewport;
         static s32 sHasPrevViewport = FALSE;
 
-        gDisplayListHeap = alloc_only_pool_init(main_pool_available() - sizeof(struct AllocOnlyPool),
-                                                MEMORY_POOL_LEFT);
         gMatStackIndex = 0;
         gCurAnimType = 0;
-        vec3s_set(viewport->vp.vtrans, node->x * 4, node->y * 4, 511);
-        vec3s_set(viewport->vp.vscale, node->width * 4, node->height * 4, 511);
+        vec3s_set(viewport.vp.vtrans, node->x * 4, node->y * 4, 511);
+        vec3s_set(viewport.vp.vscale, node->width * 4, node->height * 4, 511);
         if (b != NULL) {
             Vp viewportInterpolated;
             clear_frame_buffer(clearColor);
@@ -1461,12 +1457,12 @@ void geo_process_root(struct GraphNodeRoot *node, Vp *b, Vp *c, s32 clearColor) 
             rq_set_target_mask(RQ_TARGET_CURR);
             make_viewport_clip_rect(b);
             rq_set_target_mask(RQ_TARGET_BOTH);
-            *viewport = *b;
+            viewport = *b;
         } else if (c != NULL) {
             clear_frame_buffer(clearColor);
             make_viewport_clip_rect(c);
         }
-        sPrevViewport = *viewport;
+        sPrevViewport = viewport;
         sHasPrevViewport = TRUE;
 
         mtxf_identity(gMatStack[gMatStackIndex]);
@@ -1478,9 +1474,7 @@ void geo_process_root(struct GraphNodeRoot *node, Vp *b, Vp *c, s32 clearColor) 
         rq_set_interp_scope(0, 0);
         gCurGraphNodeRoot = NULL;
         if (gShowDebugText) {
-            print_text_fmt_int(180, 36, "MEM %d",
-                               gDisplayListHeap->totalSpace - gDisplayListHeap->usedSpace);
+            print_text_fmt_int(180, 36, "MEM %d", main_pool_available());
         }
-        main_pool_free(gDisplayListHeap);
     }
 }

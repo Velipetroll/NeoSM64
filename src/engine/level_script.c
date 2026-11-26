@@ -870,7 +870,6 @@ struct LevelCommand *level_script_execute(struct LevelCommand *cmd) {
     init_render_image();
     render_game();
     end_master_display_list();
-    alloc_display_list(0);
 
     return sCurrentCmd;
 }
