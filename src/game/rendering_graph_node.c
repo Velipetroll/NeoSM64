@@ -1077,7 +1077,6 @@ static void geo_process_object(struct Object *node) {
 
     if (node->header.gfx.unk18 == gCurGraphNodeRoot->areaIndex) {
         Mat4 *savedThrowMatrix = node->header.gfx.throwMatrix;
-        s32 preserveTransformMatrix = (savedThrowMatrix == &node->transform);
         u32 gfxFlags = node->header.gfx.node.flags;
         if (savedThrowMatrix != NULL) {
             mtxf_mul(gMatStack[gMatStackIndex + 1], *savedThrowMatrix,
@@ -1224,7 +1223,7 @@ static void geo_process_object(struct Object *node) {
 
         gMatStackIndex--;
         gCurAnimType = ANIM_TYPE_NONE;
-        node->header.gfx.throwMatrix = preserveTransformMatrix ? savedThrowMatrix : NULL;
+        node->header.gfx.throwMatrix = NULL;
         node->header.gfx.throwMatrixInterpolated = NULL;
     }
 }
