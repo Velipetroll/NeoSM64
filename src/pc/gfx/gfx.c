@@ -1720,7 +1720,9 @@ void gfx_get_dimensions(uint32_t *width, uint32_t *height) {
 }
 
 void gfx_precache_textures(void) {
-    // Only internal N64 textures are loaded on demand
+#ifdef EXTERNAL_DATA
+    r_precache_external_textures();
+#endif
 }
 
 void gfx_init(struct GfxWindowManagerAPI *wapi, void *rapi_unused, const char *window_title) {

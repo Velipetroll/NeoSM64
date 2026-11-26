@@ -180,6 +180,7 @@ GPUTexture *r_upload_texture_n64(const void *data, uint8_t fmt, uint8_t siz,
                                  const void *palette, uint8_t cms, uint8_t cmt,
                                  bool linear_filter);
 void r_free_texture(GPUTexture *tex);
+void r_precache_external_textures(void);
 
 GPUMesh *r_upload_static_mesh(const StaticMesh *mesh);
 void r_free_static_mesh(GPUMesh *mesh);

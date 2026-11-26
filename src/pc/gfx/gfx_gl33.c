@@ -18,6 +18,7 @@
 #include "../platform.h"
 
 #ifdef EXTERNAL_DATA
+#include <pthread.h>
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
 #include "stb/stb_image.h"
@@ -1380,6 +1381,262 @@ void r_free_texture(GPUTexture *tex) {
     free(tex);
 }
 
+#ifdef EXTERNAL_DATA
+typedef struct {
+    const void *data;
+    const void *pal;
+    uint8_t fmt;
+    uint8_t siz;
+    uint8_t cms;
+    uint8_t cmt;
+    uint32_t width;
+    uint32_t height;
+    bool linear_filter;
+    uint32_t bucket;
+    void *file_buf;
+    uint64_t file_size;
+    unsigned char *rgba;
+    int pw;
+    int ph;
+} PngDecodeJob;
+
+typedef struct {
+    PngDecodeJob *jobs;
+    uint32_t count;
+    volatile uint32_t next_idx;
+} PngDecodePool;
+
+static void *png_decode_worker(void *arg) {
+    PngDecodePool *pool = (PngDecodePool *)arg;
+    for (;;) {
+        uint32_t idx = __sync_fetch_and_add(&pool->next_idx, 1u);
+        if (idx >= pool->count) break;
+        PngDecodeJob *j = &pool->jobs[idx];
+        if (j->file_buf && j->file_size > 0) {
+            int ch = 0;
+            j->rgba = stbi_load_from_memory((const stbi_uc *)j->file_buf, (int)j->file_size,
+                                            &j->pw, &j->ph, &ch, 4);
+            free(j->file_buf);
+            j->file_buf = NULL;
+        }
+    }
+    return NULL;
+}
+
+static bool tex_cache_contains(uint32_t bucket, const void *data, const void *pal,
+                               uint8_t fmt, uint8_t siz, uint32_t w, uint32_t h,
+                               uint8_t cms, uint8_t cmt, bool linear) {
+    for (GPUTexture *c = s_tex_cache[bucket]; c != NULL; c = c->cache_next) {
+        if (c->key_data == data && c->key_pal == pal &&
+            c->key_fmt == fmt && c->key_siz == siz &&
+            c->width == w && c->height == h &&
+            c->cms == cms && c->cmt == cmt && c->linear_filter == linear) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void decode_and_upload_png_batch(PngDecodeJob *jobs, uint32_t count) {
+    if (count == 0) return;
+
+    /* 1. Read compressed PNG bytes sequentially on main thread (safe for zip/dir fs). */
+    uint32_t valid_count = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        char vpath[512];
+        snprintf(vpath, sizeof(vpath), "gfx/%s.png", (const char *)jobs[i].data);
+        jobs[i].file_buf = fs_load_file(vpath, &jobs[i].file_size);
+        if (jobs[i].file_buf && jobs[i].file_size > 0) {
+            valid_count++;
+        } else {
+            if (jobs[i].file_buf) { free(jobs[i].file_buf); jobs[i].file_buf = NULL; }
+        }
+    }
+
+    /* 2. Decode all PNGs in parallel across worker threads. */
+    if (valid_count >= 2) {
+        uint32_t num_threads = valid_count < 8u ? valid_count : 8u;
+        pthread_t threads[8];
+        PngDecodePool pool = { jobs, count, 0u };
+        uint32_t spawned = 0;
+        for (uint32_t t = 0; t < num_threads; t++) {
+            if (pthread_create(&threads[t], NULL, png_decode_worker, &pool) == 0) {
+                spawned++;
+            } else {
+                break;
+            }
+        }
+        if (spawned == 0) {
+            png_decode_worker(&pool);
+        } else {
+            for (uint32_t t = 0; t < spawned; t++) {
+                pthread_join(threads[t], NULL);
+            }
+        }
+    } else if (valid_count == 1) {
+        PngDecodePool pool = { jobs, count, 0u };
+        png_decode_worker(&pool);
+    }
+
+    /* 3. Upload decoded RGBA8 images to OpenGL on main thread & populate s_tex_cache. */
+    for (uint32_t i = 0; i < count; i++) {
+        PngDecodeJob *j = &jobs[i];
+        if (!j->rgba || j->pw <= 0 || j->ph <= 0) {
+            if (j->rgba) { stbi_image_free(j->rgba); j->rgba = NULL; }
+            continue;
+        }
+        if (tex_cache_contains(j->bucket, j->data, j->pal, j->fmt, j->siz,
+                               j->width, j->height, j->cms, j->cmt, j->linear_filter)) {
+            stbi_image_free(j->rgba);
+            j->rgba = NULL;
+            continue;
+        }
+
+        GPUTexture *tex = (GPUTexture *)calloc(1, sizeof(GPUTexture));
+        tex->width = j->width;
+        tex->height = j->height;
+        tex->cms = j->cms;
+        tex->cmt = j->cmt;
+        tex->linear_filter = j->linear_filter;
+        tex->is_hd = ((uint32_t)j->pw > j->width || (uint32_t)j->ph > j->height);
+        tex->ref_count = 1;
+        tex->key_data = j->data;
+        tex->key_pal = j->pal;
+        tex->key_fmt = j->fmt;
+        tex->key_siz = j->siz;
+        tex->cache_bucket = j->bucket;
+        tex->cache_next = s_tex_cache[j->bucket];
+        s_tex_cache[j->bucket] = tex;
+
+        glGenTextures(1, &tex->gl_tex);
+        glBindTexture(GL_TEXTURE_2D, tex->gl_tex);
+        r_state.bound_tex0 = tex->gl_tex;
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, j->pw, j->ph, 0, GL_RGBA, GL_UNSIGNED_BYTE, j->rgba);
+        GLenum min_filt = desired_gl_min_filter(tex);
+        GLenum mag_filt = desired_gl_mag_filter(tex);
+        tex->cur_gl_min_filter = min_filt;
+        tex->cur_gl_mag_filter = mag_filt;
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_filt);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag_filt);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap_mode_to_gl(j->cms));
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap_mode_to_gl(j->cmt));
+
+        stbi_image_free(j->rgba);
+        j->rgba = NULL;
+    }
+}
+
+static void predecode_static_mesh_textures(const StaticMesh *mesh) {
+    if (!mesh || mesh->submesh_count < 2) return;
+    PngDecodeJob *jobs = (PngDecodeJob *)calloc(mesh->submesh_count, sizeof(PngDecodeJob));
+    if (!jobs) return;
+    uint32_t job_count = 0;
+
+    for (uint32_t s = 0; s < mesh->submesh_count; s++) {
+        const StaticMaterial *m = &mesh->submeshes[s].material;
+        if (!m->tex_on || !m->tex_addr || m->tex_width == 0 || m->tex_height == 0) continue;
+        if (!is_external_tex_name((const uint8_t *)m->tex_addr)) continue;
+        bool linear = (m->other_mode_h & (3u << G_MDSFT_TEXTFILT)) != G_TF_POINT;
+        uint32_t bucket = tex_cache_hash(m->tex_addr, m->pal_addr, m->tex_fmt, m->tex_siz,
+                                         m->tex_width, m->tex_height, m->tex_cms, m->tex_cmt, linear);
+        if (tex_cache_contains(bucket, m->tex_addr, m->pal_addr, m->tex_fmt, m->tex_siz,
+                               m->tex_width, m->tex_height, m->tex_cms, m->tex_cmt, linear)) {
+            continue;
+        }
+        bool dup = false;
+        for (uint32_t k = 0; k < job_count; k++) {
+            if (jobs[k].bucket == bucket && jobs[k].data == m->tex_addr && jobs[k].pal == m->pal_addr &&
+                jobs[k].fmt == m->tex_fmt && jobs[k].siz == m->tex_siz &&
+                jobs[k].width == m->tex_width && jobs[k].height == m->tex_height &&
+                jobs[k].cms == m->tex_cms && jobs[k].cmt == m->tex_cmt &&
+                jobs[k].linear_filter == linear) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        PngDecodeJob *j = &jobs[job_count++];
+        j->data = m->tex_addr;
+        j->pal = m->pal_addr;
+        j->fmt = m->tex_fmt;
+        j->siz = m->tex_siz;
+        j->cms = m->tex_cms;
+        j->cmt = m->tex_cmt;
+        j->width = m->tex_width;
+        j->height = m->tex_height;
+        j->linear_filter = linear;
+        j->bucket = bucket;
+    }
+
+    if (job_count >= 2) {
+        decode_and_upload_png_batch(jobs, job_count);
+    }
+    free(jobs);
+}
+#endif
+
+void r_precache_external_textures(void) {
+#ifdef EXTERNAL_DATA
+    enum { BATCH_MAX = 64 };
+    PngDecodeJob batch[BATCH_MAX];
+    uint32_t batch_count = 0;
+    uint32_t total_precached = 0;
+
+    for (uint32_t m_idx = 0; m_idx < gPrebakedMeshCount; m_idx++) {
+        const StaticMesh *mesh = &gPrebakedMeshes[m_idx].mesh;
+        for (uint32_t s = 0; s < mesh->submesh_count; s++) {
+            const StaticMaterial *m = &mesh->submeshes[s].material;
+            if (!m->tex_on || !m->tex_addr || m->tex_width == 0 || m->tex_height == 0) continue;
+            if (!is_external_tex_name((const uint8_t *)m->tex_addr)) continue;
+            bool linear = (m->other_mode_h & (3u << G_MDSFT_TEXTFILT)) != G_TF_POINT;
+            uint32_t bucket = tex_cache_hash(m->tex_addr, m->pal_addr, m->tex_fmt, m->tex_siz,
+                                             m->tex_width, m->tex_height, m->tex_cms, m->tex_cmt, linear);
+            if (tex_cache_contains(bucket, m->tex_addr, m->pal_addr, m->tex_fmt, m->tex_siz,
+                                   m->tex_width, m->tex_height, m->tex_cms, m->tex_cmt, linear)) {
+                continue;
+            }
+            bool dup = false;
+            for (uint32_t k = 0; k < batch_count; k++) {
+                if (batch[k].bucket == bucket && batch[k].data == m->tex_addr && batch[k].pal == m->pal_addr &&
+                    batch[k].fmt == m->tex_fmt && batch[k].siz == m->tex_siz &&
+                    batch[k].width == m->tex_width && batch[k].height == m->tex_height &&
+                    batch[k].cms == m->tex_cms && batch[k].cmt == m->tex_cmt &&
+                    batch[k].linear_filter == linear) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            memset(&batch[batch_count], 0, sizeof(PngDecodeJob));
+            batch[batch_count].data = m->tex_addr;
+            batch[batch_count].pal = m->pal_addr;
+            batch[batch_count].fmt = m->tex_fmt;
+            batch[batch_count].siz = m->tex_siz;
+            batch[batch_count].cms = m->tex_cms;
+            batch[batch_count].cmt = m->tex_cmt;
+            batch[batch_count].width = m->tex_width;
+            batch[batch_count].height = m->tex_height;
+            batch[batch_count].linear_filter = linear;
+            batch[batch_count].bucket = bucket;
+            batch_count++;
+            if (batch_count == BATCH_MAX) {
+                decode_and_upload_png_batch(batch, batch_count);
+                total_precached += batch_count;
+                batch_count = 0;
+            }
+        }
+    }
+    if (batch_count > 0) {
+        decode_and_upload_png_batch(batch, batch_count);
+        total_precached += batch_count;
+    }
+    fprintf(stdout, "gl33: precached %u external textures using multithreaded PNG decode\n", total_precached);
+    fflush(stdout);
+#endif
+}
+
 GPUMesh *r_upload_static_mesh(const StaticMesh *mesh) {
     if (!mesh || mesh->vertex_count == 0 || mesh->index_count == 0) return NULL;
 
@@ -1439,6 +1696,9 @@ GPUMesh *r_upload_static_mesh(const StaticMesh *mesh) {
 
     gpu->submesh_count = mesh->submesh_count;
     gpu->submeshes = (GPUSubMesh *)calloc(mesh->submesh_count, sizeof(GPUSubMesh));
+#ifdef EXTERNAL_DATA
+    predecode_static_mesh_textures(mesh);
+#endif
     for (uint32_t s = 0; s < mesh->submesh_count; s++) {
         const StaticSubMesh *src = &mesh->submeshes[s];
         GPUSubMesh *dst = &gpu->submeshes[s];
