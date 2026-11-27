@@ -163,6 +163,7 @@ typedef struct {
     float fog_params[2];
     float tex_scale[2];
     float tex_size[2][2];
+    float tex_offset[4];
 } GL33UniformState;
 
 bool gl33_load_functions(void) {
@@ -293,6 +294,7 @@ static GL33ShaderEntry *create_shader(uint32_t shader_id) {
         "    vec2 u_FogParams;\n"
         "    vec2 u_TexScale;\n"
         "    vec4 u_TexSize;\n"
+        "    vec4 u_TexOffset;\n"
         "};\n"
         "out vec4 v_Color;\n"
         "out vec2 v_UV;\n"
@@ -312,7 +314,7 @@ static GL33ShaderEntry *create_shader(uint32_t shader_id) {
             "    v_Color = vec4(clamp(lit, 0.0, 1.0), a_ColorOrNormal.a);\n");
         if (opt_texgen) {
             vlen += snprintf(vs + vlen, sizeof(vs) - vlen,
-                "    v_UV = ((nrm.xy + 1.0) * 0.25) * u_TexScale + vec2(0.5);\n");
+                "    v_UV = ((vec2(nrm.x, -nrm.y) + 1.0) * 0.25) * u_TexScale - u_TexOffset.xy + vec2(0.5);\n");
         } else {
             vlen += snprintf(vs + vlen, sizeof(vs) - vlen,
                 "    v_UV = a_UV;\n");
@@ -359,6 +361,7 @@ static GL33ShaderEntry *create_shader(uint32_t shader_id) {
         "    vec2 u_FogParams;\n"
         "    vec2 u_TexScale;\n"
         "    vec4 u_TexSize;\n"
+        "    vec4 u_TexOffset;\n"
         "};\n"
         "uniform sampler2D u_Tex0;\n"
         "uniform sampler2D u_Tex1;\n"
@@ -881,6 +884,10 @@ static void fill_uniform_state_mats(GL33UniformState *ubo, const StaticMaterial 
     ubo->tex_size[0][1] = th;
     ubo->tex_size[1][0] = tw;
     ubo->tex_size[1][1] = th;
+    ubo->tex_offset[0] = m->tex_ofs_s;
+    ubo->tex_offset[1] = m->tex_ofs_t;
+    ubo->tex_offset[2] = 0.0f;
+    ubo->tex_offset[3] = 0.0f;
 }
 
 static void fill_uniform_state(GL33UniformState *ubo, const StaticMaterial *m,
@@ -2151,6 +2158,10 @@ static void draw_static_mesh_internal(GPUMesh *mesh, const float model[4][4],
         ubo.fog_params[1] = 0.0f;
         memcpy(ubo.tex_scale, sm->tex_scale, sizeof(ubo.tex_scale));
         memcpy(ubo.tex_size, sm->tex_size, sizeof(ubo.tex_size));
+        ubo.tex_offset[0] = mat.tex_ofs_s;
+        ubo.tex_offset[1] = mat.tex_ofs_t;
+        ubo.tex_offset[2] = 0.0f;
+        ubo.tex_offset[3] = 0.0f;
         uint32_t sid = (!is_2d_state &&
                         mat.cc_w0 == sm->mat.cc_w0 &&
                         mat.cc_w1 == sm->mat.cc_w1 &&

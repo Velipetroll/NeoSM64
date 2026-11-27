@@ -100,6 +100,8 @@ typedef struct {
     int8_t light_dirs[2][3];
     uint8_t light_cols[2][3];
     uint8_t ambient_col[3];
+    float tex_ofs_s;
+    float tex_ofs_t;
 } StaticMaterial;
 
 typedef struct {
