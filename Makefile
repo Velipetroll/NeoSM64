@@ -281,7 +281,6 @@ EXE := $(BUILD_DIR)/$(TARGET).html
 endif
 
 ELF := $(BUILD_DIR)/$(TARGET).elf
-LD_SCRIPT := sm64.ld
 MIO0_DIR := $(BUILD_DIR)/bin
 SOUND_BIN_DIR := $(BUILD_DIR)/sound
 TEXTURE_DIR := textures
