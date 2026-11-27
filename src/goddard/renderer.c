@@ -2088,9 +2088,9 @@ void func_801A0478(s32 idx, // material GdDl number; offsets into hilite array
 ) {
     UNUSED struct ObjCamera *unused_cam = cam;
     if (idx > 0 && idx < MAX_GD_DLS) {
-        s32 r = (s32)(colour->r * 180.0f);
-        s32 g = (s32)(colour->g * 180.0f);
-        s32 b = (s32)(colour->b * 180.0f);
+        s32 r = (s32)(colour->r * 255.0f);
+        s32 g = (s32)(colour->g * 255.0f);
+        s32 b = (s32)(colour->b * 255.0f);
         sGdGL33Mtls[idx].prim_col[0] = (uint8_t)gd_clamp_s32(r, 0, 255);
         sGdGL33Mtls[idx].prim_col[1] = (uint8_t)gd_clamp_s32(g, 0, 255);
         sGdGL33Mtls[idx].prim_col[2] = (uint8_t)gd_clamp_s32(b, 0, 255);
