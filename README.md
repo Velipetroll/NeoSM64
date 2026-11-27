@@ -1,30 +1,20 @@
-# sm64ex
-Fork of [sm64-port/sm64-port](https://github.com/sm64-port/sm64-port) with additional features. 
+# Neo-SM64
 
-Feel free to report bugs and contribute, but remember, there must be **no upload of any copyrighted asset**. 
-Run `./extract_assets.py --clean && make clean` or `make distclean` to remove ROM-originated content.
+Port nativo de **Super Mario 64** para PC (OpenGL 3.3 Core + SDL2), libre de emulación de DisplayLists en tiempo de ejecución y optimizado para hardware moderno.
 
-Please contribute **first** to the [nightly branch](https://github.com/sm64pc/sm64ex/tree/nightly/). New functionality will be merged to master once they're considered to be well-tested.
+## Características principales
+- **Renderizado OpenGL 3.3 Core nativo (`RenderQueue`):** sin intérprete de DisplayLists en tiempo de ejecución; las mallas estáticas se pre-hornean al compilar (`tools/convert_models.py` + `tools/dl2mesh_baker.c`).
+- **Interpolación de alto framerate:** soporte para 60 / 75 / 90 / 120 / 144 / 240 FPS o ilimitado con reloj de pacing bloqueado en fase.
+- **Texturas HD y streaming asíncrono (`EXTERNAL_DATA=1`):** carga directa de `.png` con `stb_image`, caché global deduplicada y precarga multihilo priorizada en segundo plano sin tirones al iniciar.
+- **Audio nativo 48 kHz `float32`:** salida SDL2 a 48,000 Hz con resampling cúbico `3:2` Catmull-Rom conservando 100% la música dinámica `.m64` y SFX originales.
+- **Código limpio para PC:** sin `lib/src/gu*.c`, sin `gDisplayListHeap`, sin direcciones crudas de N64 y E/S de guardado nativa (`src/pc/save_file_io.c`).
 
-*Read this in other languages: [Español](README_es_ES.md), [Português](README_pt_BR.md), [简体中文](README_zh_CN.md) or [Bahasa Melayu](README_ms_MY.md).*
+## Compilación (Windows / MSYS2 MinGW64)
+Coloca tu ROM legal `baserom.us.z64` en la raíz del proyecto y ejecuta:
 
-## New features
+```powershell
+$env:PATH = "C:\msys64\mingw64\bin;C:\msys64\usr\bin;" + $env:PATH
+mingw32-make PYTHON=python -j8
+```
 
- * Options menu with various settings, including button remapping.
- * Optional external data loading (so far only textures and assembled soundbanks), providing support for custom texture packs.
- * Optional analog camera and mouse look (using [Puppycam](https://github.com/FazanaJ/puppycam)).
- * Optional OpenGL1.3-based renderer for older machines, as well as the original GL2.1, D3D11 and D3D12 renderers from Emill's [n64-fast3d-engine](https://github.com/Emill/n64-fast3d-engine/).
- * Option to disable drawing distances.
- * Optional model and texture fixes (e.g. the smoke texture).
- * Skip introductory Peach & Lakitu cutscenes with the `--skip-intro` CLI option
- * Cheats menu in Options (activate with `--cheats` or by pressing L thrice in the pause menu).
- * Support for both little-endian and big-endian save files (meaning you can use save files from both sm64-port and most emulators), as well as an optional text-based save format.
-
-Recent changes in Nightly have moved the save and configuration file path to `%HOMEPATH%\AppData\Roaming\sm64ex` on Windows and `$HOME/.local/share/sm64ex` on Linux. This behaviour can be changed with the `--savepath` CLI option.
-For example `--savepath .` will read saves from the current directory (which not always matches the exe directory, but most of the time it does);
-   `--savepath '!'` will read saves from the executable directory.
-
-## Building
-For building instructions, please refer to the [wiki](https://github.com/sm64pc/sm64ex/wiki).
-
-**Make sure you have MXE first before attempting to compile for Windows on Linux and WSL. Follow the guide on the wiki.**
+El ejecutable y los recursos quedarán en `build/us_pc/` (`neo-sm64.us.f3dex2e.exe` y `res/base.zip`). Para usar packs de texturas HD externos, coloca la carpeta `gfx/` dentro de `build/us_pc/res/`.

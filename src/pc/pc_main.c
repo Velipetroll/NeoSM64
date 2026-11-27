@@ -231,7 +231,7 @@ void main_func(void) {
     #define RAPI_NAME "OpenGL 3.3 Core"
 
     char window_title[96] =
-    "Super Mario 64 EX (" RAPI_NAME ")"
+    "Neo-SM64 (" RAPI_NAME ")"
     #ifdef NIGHTLY
     " nightly " GIT_HASH
     #endif
