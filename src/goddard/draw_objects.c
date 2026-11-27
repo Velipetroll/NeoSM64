@@ -314,7 +314,7 @@ void draw_material(struct ObjMaterial *mtl) {
     if (mtlType == GD_MTL_SHINE_DL) {
         if (sPhongLight != NULL && sPhongLight->unk30 > 0.0f) {
             if (gViewUpdateCamera != NULL) {
-                func_801A0478(mtl->gddlNumber, gViewUpdateCamera, &sPhongLight->position,
+                gd_update_phong_hilite(mtl->gddlNumber, gViewUpdateCamera, &sPhongLight->position,
                               &sLightPositionOffset, &sPhongLightPosition, &sPhongLight->colour);
             } else {
                 fatal_printf("draw_material() no active camera for phong");

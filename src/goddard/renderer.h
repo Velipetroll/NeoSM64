@@ -79,8 +79,8 @@ void set_light_id(s32 index);
 void set_light_num(s32 n);
 s32 create_mtl_gddl(s32 mtlType);
 void branch_to_gddl(s32 dlNum);
-void func_801A0478(s32, struct ObjCamera *, struct GdVec3f *, struct GdVec3f *, struct GdVec3f *, struct GdColour *);
-void func_801A0478(s32 idx, struct ObjCamera *cam, UNUSED struct GdVec3f *arg2, UNUSED struct GdVec3f *arg3,
+void gd_update_phong_hilite(s32, struct ObjCamera *, struct GdVec3f *, struct GdVec3f *, struct GdVec3f *, struct GdColour *);
+void gd_update_phong_hilite(s32 idx, struct ObjCamera *cam, UNUSED struct GdVec3f *arg2, UNUSED struct GdVec3f *arg3,
                    struct GdVec3f *arg4, struct GdColour *colour);
 s32 func_801A086C(s32 id, struct GdColour *colour, s32 material);
 void set_Vtx_norm_buf_1(struct GdVec3f *norm);

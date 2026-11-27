@@ -402,7 +402,7 @@ static struct MarioAnimDmaRelatedThing *func_802789F0(u8 *srcAddr) {
     return sp1C;
 }
 
-void func_80278A78(struct MarioAnimation *a, void *b, struct Animation *target) {
+void init_dma_table_list(struct MarioAnimation *a, void *b, struct Animation *target) {
     if (b != NULL) {
         a->animDmaTable = func_802789F0(b);
     }

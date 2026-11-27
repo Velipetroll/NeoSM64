@@ -44,7 +44,7 @@ struct GraphNode **gLoadedGraphNodes = D_8033A160;
 struct Area *gAreas = gAreaData;
 struct Area *gCurrentArea = NULL;
 struct CreditsEntry *gCurrCreditsEntry = NULL;
-Vp *gViewportFullscreen = NULL;
+Vp *gViewportOverride = NULL;
 Vp *gViewportClip = NULL;
 s16 gWarpTransDelay = 0;
 u32 gFBSetColor = 0;
@@ -97,7 +97,7 @@ void override_viewport_and_clip(Vp *a, Vp *b, u8 c, u8 d, u8 e) {
     u16 sp6 = ((c >> 3) << 11) | ((d >> 3) << 6) | ((e >> 3) << 1) | 1;
 
     gFBSetColor = (sp6 << 16) | sp6;
-    gViewportFullscreen = a;
+    gViewportOverride = a;
     gViewportClip = b;
 }
 
@@ -372,7 +372,7 @@ void play_transition_after_delay(s16 transType, s16 time, u8 red, u8 green, u8 b
 
 void render_game(void) {
     if (gCurrentArea != NULL && !gWarpTransition.pauseRendering) {
-        geo_process_root(gCurrentArea->unk04, gViewportFullscreen, gViewportClip, gFBSetColor);
+        geo_process_root(gCurrentArea->unk04, gViewportOverride, gViewportClip, gFBSetColor);
 
         rq_push_scissor(0, BORDER_HEIGHT, SCREEN_WIDTH, SCREEN_HEIGHT - 2 * BORDER_HEIGHT);
         render_hud();
@@ -411,13 +411,13 @@ void render_game(void) {
         }
     } else {
         render_text_labels();
-        if (gViewportClip != NULL) {
+        if (gViewportClip != 0) {
             clear_viewport(gViewportClip, gWarpTransFBSetColor);
         } else {
             clear_frame_buffer(gWarpTransFBSetColor);
         }
     }
 
-    gViewportFullscreen = NULL;
-    gViewportClip = NULL;
+    gViewportOverride = NULL;
+    gViewportClip = 0;
 }

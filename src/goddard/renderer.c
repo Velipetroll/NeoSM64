@@ -2055,7 +2055,7 @@ void branch_to_gddl(s32 dlNum) {
 
 /* 24EC48 -> 24F03C */
 // phong shading function (N64 guLookAtHilite / gDPSetHilite1Tile specular offset)
-void func_801A0478(s32 idx, // material GdDl number; offsets into hilite array
+void gd_update_phong_hilite(s32 idx, // material GdDl number; offsets into hilite array
                    struct ObjCamera *cam, UNUSED struct GdVec3f *arg2, UNUSED struct GdVec3f *arg3,
                    struct GdVec3f *arg4,   // unit vector from object toward light source
                    struct GdColour *colour // light color

@@ -856,13 +856,13 @@ u64 *synthesis_process_notes(s16 *aiBuf, s32 bufLen, u64 *cmd) {
 
 #ifdef VERSION_EU
                         if (synthesisState->restart != FALSE) {
-                            aSetLoop(cmd++, (ADPCM_STATE *)audioBookSample->loop->state);
+                            aSetLoop(cmd++, audioBookSample->loop->state);
                             flags = A_LOOP; // = 2
                             synthesisState->restart = FALSE;
                         }
 #else
                         if (note->restart != FALSE) {
-                            aSetLoop(cmd++, (ADPCM_STATE *)audioBookSample->loop->state);
+                            aSetLoop(cmd++, audioBookSample->loop->state);
                             flags = A_LOOP; // = 2
                             note->restart = FALSE;
                         }

@@ -30,8 +30,8 @@ extern OSMesgQueue D_80339CB8;
 extern OSMesg D_80339CD0;
 extern OSMesg D_80339CD4;
 extern struct VblankHandler gGameVblankHandler;
-extern void *gMarioAnimsMemAlloc;
-extern void *gDemoInputsMemAlloc;
+extern void *gMarioAnimsBuf;
+extern void *gDemoInputsBuf;
 extern struct SPTask *gGfxSPTask;
 extern Gfx *gDisplayListHead;
 extern u8 *gGfxPoolEnd;
@@ -39,7 +39,7 @@ extern struct GfxPool *gGfxPool;
 extern u8 gControllerBits;
 extern s8 gEepromProbe;
 
-extern void (*gVblankCallback)(void);
+extern void (*gVblankHandlerFunc)(void);
 extern struct Controller *gPlayer1Controller;
 extern struct Controller *gPlayer2Controller;
 extern struct Controller *gPlayer3Controller;
@@ -49,7 +49,7 @@ extern struct DemoInput gRecordedDemoInput;
 
 // this area is the demo input + the header. when the demo is loaded in, there is a header the size
 // of a single word next to the input list. this word is the current ID count.
-extern struct MarioAnimation D_80339D10;
+extern struct MarioAnimation gMarioAnimsList;
 extern struct MarioAnimation gDemo;
 
 extern u8 gMarioAnims[];

@@ -42,7 +42,7 @@ void aMixImpl(int16_t gain, uint16_t in_addr, uint16_t out_addr);
 #define aSetVolume32(pkt, f, v, tr) aSetVolume(pkt, f, v, (int16_t)((tr) >> 16), (int16_t)(tr))
 #define aInterleave(pkt, l, r) aInterleaveImpl(l, r)
 #define aDMEMMove(pkt, i, o, c) aDMEMMoveImpl(i, o, c)
-#define aSetLoop(pkt, a) aSetLoopImpl(a)
+#define aSetLoop(pkt, a) aSetLoopImpl((ADPCM_STATE *)(a))
 #define aADPCMdec(pkt, f, s) aADPCMdecImpl(f, s)
 #define aResample(pkt, f, p, s) aResampleImpl(f, p, s)
 #define aEnvMixer(pkt, f, s) aEnvMixerImpl(f, s)

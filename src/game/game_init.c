@@ -43,9 +43,10 @@ OSMesgQueue D_80339CB8;
 OSMesg D_80339CD0;
 OSMesg D_80339CD4;
 struct VblankHandler gGameVblankHandler;
-void *gMarioAnimsMemAlloc;
-void *gDemoInputsMemAlloc;
-struct MarioAnimation D_80339D10;
+// Framebuffer & Z-buffer pointers (N64 physical addresses removed on PC)
+void *gMarioAnimsBuf;
+void *gDemoInputsBuf;
+struct MarioAnimation gMarioAnimsList;
 struct MarioAnimation gDemo;
 UNUSED u8 filler80339D30[0x90];
 
@@ -54,7 +55,7 @@ u32 gGlobalTimer = 0;
 
 static u16 sCurrFBNum = 0;
 u16 frameBufferIndex = 0;
-void (*gVblankCallback)(void) = NULL;
+void (*gVblankHandlerFunc)(void) = NULL;
 struct Controller *gPlayer1Controller = &gControllers[0];
 struct Controller *gPlayer2Controller = &gControllers[1];
 // probably debug only, see note below
@@ -195,9 +196,9 @@ void config_gfx_pool(void) {
 /** Handles vsync. */
 void display_and_vsync(void) {
     profiler_log_thread5_time(BEFORE_DISPLAY_LISTS);
-    if (gVblankCallback != NULL) {
-        gVblankCallback();
-        gVblankCallback = NULL;
+    if (gVblankHandlerFunc != NULL) {
+        gVblankHandlerFunc();
+        gVblankHandlerFunc = NULL;
     }
     send_display_list(&gGfxPool->spTask);
     profiler_log_thread5_time(AFTER_DISPLAY_LISTS);
@@ -441,12 +442,12 @@ void init_controllers(void) {
 void setup_game_memory(void) {
     UNUSED u8 pad[8];
 
-    gMarioAnimsMemAlloc = main_pool_alloc(0x4000, MEMORY_POOL_LEFT);
-    set_segment_base_addr(17, gMarioAnimsMemAlloc);
-    func_80278A78(&D_80339D10, gMarioAnims, gMarioAnimsMemAlloc);
-    gDemoInputsMemAlloc = main_pool_alloc(2048, MEMORY_POOL_LEFT);
-    set_segment_base_addr(24, gDemoInputsMemAlloc);
-    func_80278A78(&gDemo, gDemoInputs, gDemoInputsMemAlloc);
+    gMarioAnimsBuf = main_pool_alloc(0x4000, MEMORY_POOL_LEFT);
+    set_segment_base_addr(17, (void *) gMarioAnimsBuf);
+    init_dma_table_list(&gMarioAnimsList, gMarioAnims, gMarioAnimsBuf);
+    gDemoInputsBuf = main_pool_alloc(2048, MEMORY_POOL_LEFT);
+    set_segment_base_addr(24, (void *) gDemoInputsBuf);
+    init_dma_table_list(&gDemo, gDemoInputs, gDemoInputsBuf);
     load_segment(0x10, _entrySegmentRomStart, _entrySegmentRomEnd, MEMORY_POOL_LEFT);
     load_segment_decompress(2, _segment2_mio0SegmentRomStart, _segment2_mio0SegmentRomEnd);
 }

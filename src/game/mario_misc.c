@@ -94,7 +94,7 @@ Gfx *geo_draw_mario_head_goddard(s32 callContext, struct GraphNode *node, Mat4 *
         }
         gdm_gettestdl_gl33(asGenerated->parameter, (u8)(node->flags >> 8));
         gfx = NULL;
-        gVblankCallback = gd_vblank;
+        gVblankHandlerFunc = gd_vblank;
         sfx = gd_sfx_to_play();
         play_menu_sounds(sfx);
     }

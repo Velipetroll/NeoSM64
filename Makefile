@@ -374,7 +374,6 @@ ULTRA_C_FILES := \
   alBnkfNew.c \
   ldiv.c
 
-C_FILES := $(filter-out src/game/main.c,$(C_FILES))
 ULTRA_C_FILES := $(addprefix lib/src/,$(ULTRA_C_FILES))
 
 # "If we're not N64, use the above"
