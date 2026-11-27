@@ -1,5 +1,7 @@
 # Neo-SM64
 
+*(Versión en español: [README_es.md](README_es.md))*
+
 Port nativo de **Super Mario 64** para PC (OpenGL 3.3 Core + SDL2), libre de emulación de DisplayLists en tiempo de ejecución y optimizado para hardware moderno.
 
 ## Características principales
