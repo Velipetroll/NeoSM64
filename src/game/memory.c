@@ -11,7 +11,6 @@
 #include "main.h"
 #include "memory.h"
 #include "segment_symbols.h"
-#include "segments.h"
 
 // round up to the next multiple
 #define ALIGN4(val) (((val) + 0x3) & ~0x3)
@@ -66,12 +65,12 @@ struct MainPoolBlock *sPoolListHeadR;
 static struct MainPoolState *gMainPoolState = NULL;
 
 uintptr_t set_segment_base_addr(s32 segment, void *addr) {
-    sSegmentTable[segment] = (uintptr_t) addr & 0x1FFFFFFF;
+    sSegmentTable[segment] = (uintptr_t) addr;
     return sSegmentTable[segment];
 }
 
 void *get_segment_base_addr(s32 segment) {
-    return (void *) (sSegmentTable[segment] | 0x80000000);
+    return (void *) sSegmentTable[segment];
 }
 
 void *segmented_to_virtual(const void *addr) {

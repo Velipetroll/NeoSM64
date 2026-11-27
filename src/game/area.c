@@ -44,8 +44,8 @@ struct GraphNode **gLoadedGraphNodes = D_8033A160;
 struct Area *gAreas = gAreaData;
 struct Area *gCurrentArea = NULL;
 struct CreditsEntry *gCurrCreditsEntry = NULL;
-Vp *D_8032CE74 = NULL;
-Vp *D_8032CE78 = NULL;
+Vp *gViewportFullscreen = NULL;
+Vp *gViewportClip = NULL;
 s16 gWarpTransDelay = 0;
 u32 gFBSetColor = 0;
 u32 gWarpTransFBSetColor = 0;
@@ -97,8 +97,8 @@ void override_viewport_and_clip(Vp *a, Vp *b, u8 c, u8 d, u8 e) {
     u16 sp6 = ((c >> 3) << 11) | ((d >> 3) << 6) | ((e >> 3) << 1) | 1;
 
     gFBSetColor = (sp6 << 16) | sp6;
-    D_8032CE74 = a;
-    D_8032CE78 = b;
+    gViewportFullscreen = a;
+    gViewportClip = b;
 }
 
 void set_warp_transition_rgb(u8 red, u8 green, u8 blue) {
@@ -372,7 +372,7 @@ void play_transition_after_delay(s16 transType, s16 time, u8 red, u8 green, u8 b
 
 void render_game(void) {
     if (gCurrentArea != NULL && !gWarpTransition.pauseRendering) {
-        geo_process_root(gCurrentArea->unk04, D_8032CE74, D_8032CE78, gFBSetColor);
+        geo_process_root(gCurrentArea->unk04, gViewportFullscreen, gViewportClip, gFBSetColor);
 
         rq_push_scissor(0, BORDER_HEIGHT, SCREEN_WIDTH, SCREEN_HEIGHT - 2 * BORDER_HEIGHT);
         render_hud();
@@ -388,8 +388,8 @@ void render_game(void) {
             gSaveOptSelectIndex = gPauseScreenMode;
         }
 
-        if (D_8032CE78 != NULL) {
-            make_viewport_clip_rect(D_8032CE78);
+        if (gViewportClip != NULL) {
+            make_viewport_clip_rect(gViewportClip);
         } else {
             rq_push_scissor(0, BORDER_HEIGHT, SCREEN_WIDTH, SCREEN_HEIGHT - 2 * BORDER_HEIGHT);
         }
@@ -411,13 +411,13 @@ void render_game(void) {
         }
     } else {
         render_text_labels();
-        if (D_8032CE78 != 0) {
-            clear_viewport(D_8032CE78, gWarpTransFBSetColor);
+        if (gViewportClip != NULL) {
+            clear_viewport(gViewportClip, gWarpTransFBSetColor);
         } else {
             clear_frame_buffer(gWarpTransFBSetColor);
         }
     }
 
-    D_8032CE74 = NULL;
-    D_8032CE78 = 0;
+    gViewportFullscreen = NULL;
+    gViewportClip = NULL;
 }

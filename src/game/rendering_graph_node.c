@@ -598,7 +598,7 @@ static void geo_process_generated_list(struct GraphNodeGenerated *node) {
         rq_set_active_mtx_pair(NULL, NULL);
 
         if (list != 0) {
-            geo_append_display_list((void *) VIRTUAL_TO_PHYSICAL(list), node->fnNode.node.flags >> 8);
+            geo_append_display_list((void *) list, node->fnNode.node.flags >> 8);
         }
     }
     if (node->fnNode.node.children != NULL) {
@@ -642,7 +642,7 @@ static void geo_process_background(struct GraphNodeBackground *node) {
             list = node->fnNode.func(GEO_CONTEXT_RENDER, &node->fnNode.node,
                                      (struct AllocOnlyPool *) gMatStack[gMatStackIndex]);
             if (list != 0 && list != (Gfx *)1) {
-                rq_push_static_mesh((void *) VIRTUAL_TO_PHYSICAL(list), gMatStack[gMatStackIndex],
+                rq_push_static_mesh((void *) list, gMatStack[gMatStackIndex],
                                     (gCurGraphNodeMasterList && (gCurGraphNodeMasterList->node.flags & GRAPH_RENDER_Z_BUFFER) != 0),
                                     (uint8_t)(node->fnNode.node.flags >> 8));
             }
@@ -651,7 +651,7 @@ static void geo_process_background(struct GraphNodeBackground *node) {
             list = node->fnNode.func(GEO_CONTEXT_RENDER, &node->fnNode.node,
                                      (struct AllocOnlyPool *) gMatStack[gMatStackIndex]);
             if (list != 0 && list != (Gfx *)1) {
-                rq_push_static_mesh((void *) VIRTUAL_TO_PHYSICAL(list), gMatStack[gMatStackIndex],
+                rq_push_static_mesh((void *) list, gMatStack[gMatStackIndex],
                                     (gCurGraphNodeMasterList && (gCurGraphNodeMasterList->node.flags & GRAPH_RENDER_Z_BUFFER) != 0),
                                     (uint8_t)(node->fnNode.node.flags >> 8));
             }
@@ -664,7 +664,7 @@ static void geo_process_background(struct GraphNodeBackground *node) {
             listInterpolated = node->fnNode.func(GEO_CONTEXT_RENDER, &node->fnNode.node,
                                                  (struct AllocOnlyPool *) gMatStackMid[gMatStackIndex]);
             if (listInterpolated != 0 && listInterpolated != (Gfx *)1) {
-                rq_push_static_mesh((void *) VIRTUAL_TO_PHYSICAL(listInterpolated), gMatStackMid[gMatStackIndex],
+                rq_push_static_mesh((void *) listInterpolated, gMatStackMid[gMatStackIndex],
                                     (gCurGraphNodeMasterList && (gCurGraphNodeMasterList->node.flags & GRAPH_RENDER_Z_BUFFER) != 0),
                                     (uint8_t)(node->fnNode.node.flags >> 8));
             }
