@@ -2091,12 +2091,9 @@ s32 func_801A086C(s32 id, struct GdColour *colour, s32 material) {
             float dx = (float)gd_clamp_s32((s32)sLightDirections[i].x, -127, 127);
             float dy = (float)gd_clamp_s32((s32)sLightDirections[i].y, -127, 127);
             float dz = (float)gd_clamp_s32((s32)sLightDirections[i].z, -127, 127);
-            float len = sqrtf(dx * dx + dy * dy + dz * dz);
-            if (len > 0.0f) {
-                rl.dirs[i][0] = dx / len;
-                rl.dirs[i][1] = dy / len;
-                rl.dirs[i][2] = dz / len;
-            }
+            rl.dirs[i][0] = dx * (1.0f / 127.0f);
+            rl.dirs[i][1] = dy * (1.0f / 127.0f);
+            rl.dirs[i][2] = dz * (1.0f / 127.0f);
         }
     }
 
