@@ -1247,8 +1247,8 @@ void func_8019BD0C(s32 dlNum, s32 gfxIdx) {
         verts[i].pos[0] = (float)sv->ob[0];
         verts[i].pos[1] = (float)sv->ob[1];
         verts[i].pos[2] = (float)sv->ob[2];
-        verts[i].uv[0] = (float)sv->tc[0] / uv_div;
-        verts[i].uv[1] = (float)sv->tc[1] / uv_div;
+        verts[i].uv[0] = (float)sv->tc[0] / uv_div + 0.5f;
+        verts[i].uv[1] = (float)sv->tc[1] / uv_div + 0.5f;
         verts[i].color_or_normal[0] = 1.0f;
         verts[i].color_or_normal[1] = 1.0f;
         verts[i].color_or_normal[2] = 1.0f;

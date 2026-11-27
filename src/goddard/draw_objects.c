@@ -890,9 +890,12 @@ void draw_particle(struct GdObj *obj) {
     }
 
     if (ptc->unk5C > 0) {
+        extern void rq_set_interp_scope(uint64_t obj_id, uint64_t node_id);
         ptc->unk1C->gdDls[2] = ptc->unk5C;
+        rq_set_interp_scope((uint64_t)(uintptr_t)ptc, 0);
         draw_shape_2d(ptc->unk1C, 2, 1.0f, 1.0f, 1.0f, ptc->unk20.x, ptc->unk20.y, ptc->unk20.z, 0.0f,
                       0.0f, 0.0f, 0.0f, 0.0f, 0.0f, -1, 0);
+        rq_set_interp_scope(0, 0);
     }
     if (ptc->unk60 == 3) {
         if (ptc->unk6C != NULL) {
