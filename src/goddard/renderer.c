@@ -888,7 +888,22 @@ void gd_gl33_flush_batch(void) {
         return;
     }
     if (sGdLightsDirty) {
-        rq_push_lights_layered(&sGdActiveLights, sGdRenderLayer);
+        RenderLights viewLights = sGdActiveLights;
+        for (int i = 0; i < 2; i++) {
+            float wx = sGdActiveLights.dirs[i][0];
+            float wy = sGdActiveLights.dirs[i][1];
+            float wz = sGdActiveLights.dirs[i][2];
+            float vx = wx * sGdViewMtx[0][0] + wy * sGdViewMtx[1][0] + wz * sGdViewMtx[2][0];
+            float vy = wx * sGdViewMtx[0][1] + wy * sGdViewMtx[1][1] + wz * sGdViewMtx[2][1];
+            float vz = wx * sGdViewMtx[0][2] + wy * sGdViewMtx[1][2] + wz * sGdViewMtx[2][2];
+            float vlen = sqrtf(vx * vx + vy * vy + vz * vz);
+            if (vlen > 1e-6f) {
+                viewLights.dirs[i][0] = vx / vlen;
+                viewLights.dirs[i][1] = vy / vlen;
+                viewLights.dirs[i][2] = vz / vlen;
+            }
+        }
+        rq_push_lights_layered(&viewLights, sGdRenderLayer);
         sGdLightsDirty = false;
     }
 
@@ -904,17 +919,22 @@ void gd_gl33_flush_batch(void) {
     }
 
     if (sGdShineActive) {
-        /* Compute N64-style Phong specular hilite UVs around half-vector H = normalize(L + V). */
-        float lx = sGdHiliteDir[0], ly = sGdHiliteDir[1], lz = sGdHiliteDir[2];
+        /* Transform world-space Phong light direction into camera (view) space, then compute
+         * N64-style specular highlight UVs around half-vector H = normalize(L_view + V_view). */
+        float wlx = sGdHiliteDir[0], wly = sGdHiliteDir[1], wlz = sGdHiliteDir[2];
+        float lx = wlx * sGdViewMtx[0][0] + wly * sGdViewMtx[1][0] + wlz * sGdViewMtx[2][0];
+        float ly = wlx * sGdViewMtx[0][1] + wly * sGdViewMtx[1][1] + wlz * sGdViewMtx[2][1];
+        float lz = wlx * sGdViewMtx[0][2] + wly * sGdViewMtx[1][2] + wlz * sGdViewMtx[2][2];
         float llen = sqrtf(lx * lx + ly * ly + lz * lz);
         if (llen > 1e-6f) { lx /= llen; ly /= llen; lz /= llen; }
         else { lx = 0.0f; ly = 0.5f; lz = 0.866f; }
+
         float hx = lx, hy = ly, hz = lz + 1.0f;
         float hlen = sqrtf(hx * hx + hy * hy + hz * hz);
         if (hlen > 1e-6f) { hx /= hlen; hy /= hlen; hz /= hlen; }
         else { hx = 0.0f; hy = 0.0f; hz = 1.0f; }
 
-        /* Orthonormal basis (R, U, H) */
+        /* Right-handed orthonormal basis (R, U, H) around H */
         float rx = hz, ry = 0.0f, rz = -hx;
         float rlen = sqrtf(rx * rx + rz * rz);
         if (rlen > 1e-6f) { rx /= rlen; rz /= rlen; }
@@ -941,6 +961,7 @@ void gd_gl33_flush_batch(void) {
             float vz = nx * mv[0][2] + ny * mv[1][2] + nz * mv[2][2];
             float vlen = sqrtf(vx * vx + vy * vy + vz * vz);
             if (vlen > 1e-6f) { vx /= vlen; vy /= vlen; vz /= vlen; }
+
             float dz = vx * hx + vy * hy + vz * hz;
             if (dz <= 0.0f) {
                 sGdBatchVerts[i].uv[0] = 0.5f;
@@ -1976,6 +1997,7 @@ void func_8019F318(struct ObjCamera *cam, f32 arg1, f32 arg2, f32 arg3, f32 arg4
         gd_gl33_flush_batch();
         memcpy(sGdViewMtx, cam->unkE8, sizeof(float) * 16);
         rq_push_camera_layered(sGdViewMtx, sGdProjMtx, sGdRenderLayer);
+        sGdLightsDirty = true;
     }
 }
 
