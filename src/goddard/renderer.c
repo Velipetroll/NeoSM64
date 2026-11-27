@@ -888,7 +888,24 @@ void gd_gl33_flush_batch(void) {
         return;
     }
     if (sGdLightsDirty) {
-        rq_push_lights_layered(&sGdActiveLights, sGdRenderLayer);
+        /* Goddard computes light directions in world space (N64 put LookAt on G_MTX_PROJECTION),
+         * while GL33 shades view-space normals (mat3(model * view) * n). Rotate dirs into view space. */
+        RenderLights viewLights = sGdActiveLights;
+        for (int i = 0; i < 2; i++) {
+            float wx = sGdActiveLights.dirs[i][0];
+            float wy = sGdActiveLights.dirs[i][1];
+            float wz = sGdActiveLights.dirs[i][2];
+            float vx = wx * sGdViewMtx[0][0] + wy * sGdViewMtx[1][0] + wz * sGdViewMtx[2][0];
+            float vy = wx * sGdViewMtx[0][1] + wy * sGdViewMtx[1][1] + wz * sGdViewMtx[2][1];
+            float vz = wx * sGdViewMtx[0][2] + wy * sGdViewMtx[1][2] + wz * sGdViewMtx[2][2];
+            float vlen = sqrtf(vx * vx + vy * vy + vz * vz);
+            if (vlen > 1e-6f) {
+                viewLights.dirs[i][0] = vx / vlen;
+                viewLights.dirs[i][1] = vy / vlen;
+                viewLights.dirs[i][2] = vz / vlen;
+            }
+        }
+        rq_push_lights_layered(&viewLights, sGdRenderLayer);
         sGdLightsDirty = false;
     }
 
@@ -919,7 +936,7 @@ void gd_gl33_flush_batch(void) {
         rq_push_dynamic_tris_layered(sGdBatchVerts, (size_t)sGdBatchCount, &mat,
                                      sGdModelMtxStack[sGdModelSP],
                                      gd_texture_mario_face_shine, G_IM_FMT_IA, G_IM_SIZ_8b,
-                                     32, 32, G_TX_WRAP | G_TX_NOMIRROR, G_TX_WRAP | G_TX_NOMIRROR,
+                                     32, 32, G_TX_CLAMP, G_TX_CLAMP,
                                      true, sGdRenderLayer);
     } else {
         const Gfx cc = gsDPSetCombineMode(G_CC_SHADE, G_CC_SHADE);
@@ -1522,6 +1539,9 @@ void gdm_gettestdl_gl33(s32 id, u8 layer) {
     sGdRenderLayer = layer;
     sGdBatchCount = 0;
     sGdShineActive = false;
+    sGdPrimCol[0] = sGdPrimCol[1] = sGdPrimCol[2] = sGdPrimCol[3] = 255;
+    sGdHiliteOfs[0] = 0.0f;
+    sGdHiliteOfs[1] = 0.0f;
     sGdLightsDirty = true;
     memset(&sGdActiveLights, 0, sizeof(sGdActiveLights));
     sGdGeomMode = G_ZBUFFER | G_SHADE | G_CULL_BACK | G_LIGHTING | G_SHADING_SMOOTH;
@@ -1929,6 +1949,7 @@ void func_8019F318(struct ObjCamera *cam, f32 arg1, f32 arg2, f32 arg3, f32 arg4
         gd_gl33_flush_batch();
         memcpy(sGdViewMtx, cam->unkE8, sizeof(float) * 16);
         rq_push_camera_layered(sGdViewMtx, sGdProjMtx, sGdRenderLayer);
+        sGdLightsDirty = true;
     }
 }
 
@@ -2033,10 +2054,10 @@ void branch_to_gddl(s32 dlNum) {
 }
 
 /* 24EC48 -> 24F03C */
-// phong shading function (N64 guLookAtHilite specular offset)
+// phong shading function (N64 guLookAtHilite / gDPSetHilite1Tile specular offset)
 void func_801A0478(s32 idx, // material GdDl number; offsets into hilite array
                    struct ObjCamera *cam, UNUSED struct GdVec3f *arg2, UNUSED struct GdVec3f *arg3,
-                   struct GdVec3f *arg4,   // vector to light source
+                   struct GdVec3f *arg4,   // unit vector from object toward light source
                    struct GdColour *colour // light color
 ) {
     if (idx > 0 && idx < MAX_GD_DLS) {
@@ -2048,8 +2069,8 @@ void func_801A0478(s32 idx, // material GdDl number; offsets into hilite array
         sGdGL33Mtls[idx].prim_col[2] = (uint8_t)gd_clamp_s32(b, 0, 255);
         sGdGL33Mtls[idx].prim_col[3] = 255;
 
-        float ofs_s = 0.0f;
-        float ofs_t = 0.0f;
+        float ofs_s = 32.0f;
+        float ofs_t = 32.0f;
         if (cam != NULL && arg4 != NULL) {
             float lwx = arg4->x;
             float lwy = arg4->y;
@@ -2063,17 +2084,18 @@ void func_801A0478(s32 idx, // material GdDl number; offsets into hilite array
                 float lx = lwx * cam->unkE8[0][0] + lwy * cam->unkE8[1][0] + lwz * cam->unkE8[2][0];
                 float ly = lwx * cam->unkE8[0][1] + lwy * cam->unkE8[1][1] + lwz * cam->unkE8[2][1];
                 float lz = lwx * cam->unkE8[0][2] + lwy * cam->unkE8[1][2] + lwz * cam->unkE8[2][2];
-                /* Half-vector H = normalize(L_view + V_view), where V_view = (0, 0, +1) */
+                /* Blinn-Phong half-vector H = normalize(L_view + V_view), where V_view = (0, 0, +1) */
                 float hx = lx;
                 float hy = ly;
                 float hz = lz + 1.0f;
                 float hlen = sqrtf(hx * hx + hy * hy + hz * hz);
-                if (hlen > 1e-5f) {
+                if (hlen > 0.1f) {
                     hx /= hlen;
                     hy /= hlen;
-                    /* Shift mario_face_shine.ia8 (32x32, tex_scale=0x07C0 -> 62.0) so peak at (16,16) lands on nrm == H */
-                    ofs_s =  hx * 15.5f;
-                    ofs_t = -hy * 15.5f;
+                    /* Shift mario_face_shine.ia8 (32x32, tex_scale=0x07C0 -> 62.0) so peak at (16,16)
+                     * lands on nrm.xy == H.xy under N64 +nrm.x/+nrm.y G_TEXTURE_GEN mapping. */
+                    ofs_s = hx * 15.5f;
+                    ofs_t = hy * 15.5f;
                 }
             }
         }

@@ -314,7 +314,7 @@ static GL33ShaderEntry *create_shader(uint32_t shader_id) {
             "    v_Color = vec4(clamp(lit, 0.0, 1.0), a_ColorOrNormal.a);\n");
         if (opt_texgen) {
             vlen += snprintf(vs + vlen, sizeof(vs) - vlen,
-                "    v_UV = ((vec2(nrm.x, -nrm.y) + 1.0) * 0.25) * u_TexScale - u_TexOffset.xy + vec2(0.5);\n");
+                "    v_UV = ((nrm.xy + 1.0) * 0.25) * u_TexScale - u_TexOffset.xy + vec2(0.5);\n");
         } else {
             vlen += snprintf(vs + vlen, sizeof(vs) - vlen,
                 "    v_UV = a_UV;\n");

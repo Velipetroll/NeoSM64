@@ -1234,13 +1234,17 @@ static void rq_exec_dyn_interp(const RQDynTrisData *d, const RQDynTrisData *prev
         if (!jump) {
             if (memcmp(prev_d->mat.env_color, d->mat.env_color, 4) != 0 ||
                 memcmp(prev_d->mat.prim_color, d->mat.prim_color, 4) != 0 ||
-                memcmp(prev_d->mat.fog_color, d->mat.fog_color, 4) != 0) {
+                memcmp(prev_d->mat.fog_color, d->mat.fog_color, 4) != 0 ||
+                prev_d->mat.tex_ofs_s != d->mat.tex_ofs_s ||
+                prev_d->mat.tex_ofs_t != d->mat.tex_ofs_t) {
                 imat = d->mat;
                 for (int k = 0; k < 4; k++) {
                     imat.env_color[k] = (uint8_t)(prev_d->mat.env_color[k] + (d->mat.env_color[k] - prev_d->mat.env_color[k]) * alpha + 0.5f);
                     imat.prim_color[k] = (uint8_t)(prev_d->mat.prim_color[k] + (d->mat.prim_color[k] - prev_d->mat.prim_color[k]) * alpha + 0.5f);
                     imat.fog_color[k] = (uint8_t)(prev_d->mat.fog_color[k] + (d->mat.fog_color[k] - prev_d->mat.fog_color[k]) * alpha + 0.5f);
                 }
+                imat.tex_ofs_s = prev_d->mat.tex_ofs_s + (d->mat.tex_ofs_s - prev_d->mat.tex_ofs_s) * alpha;
+                imat.tex_ofs_t = prev_d->mat.tex_ofs_t + (d->mat.tex_ofs_t - prev_d->mat.tex_ofs_t) * alpha;
                 mat_ptr = &imat;
             }
         } else {
