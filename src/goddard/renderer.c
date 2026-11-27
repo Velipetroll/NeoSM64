@@ -808,9 +808,11 @@ typedef struct {
     bool is_stub;
     RenderLights lights;
     uint8_t prim_col[4];
+    float hilite_dir[3];
 } GdGL33Mtl;
 
 static GdGL33Mtl sGdGL33Mtls[MAX_GD_DLS];
+static float sGdHiliteDir[3] = {0.0f, 0.5f, 0.866f};
 static s32 sGdEmitActive = FALSE;
 static u8 sGdRenderLayer = 0;
 static float sGdViewMtx[4][4];
@@ -893,9 +895,6 @@ void gd_gl33_flush_batch(void) {
     StaticMaterial mat;
     memset(&mat, 0, sizeof(mat));
     mat.geometry_mode = sGdGeomMode;
-    if (sGdShineActive) {
-        mat.geometry_mode |= G_TEXTURE_GEN;
-    }
     bool has_zbuf = (sActiveView == NULL) || ((sActiveView->flags & VIEW_ALLOC_ZBUF) != 0);
     if (D_801BB184 != 0xff) {
         mat.other_mode_l = has_zbuf ? (G_RM_AA_ZB_XLU_SURF | G_RM_AA_ZB_XLU_SURF2)
@@ -905,6 +904,59 @@ void gd_gl33_flush_batch(void) {
     }
 
     if (sGdShineActive) {
+        /* Compute N64-style Phong specular hilite UVs around half-vector H = normalize(L + V). */
+        float lx = sGdHiliteDir[0], ly = sGdHiliteDir[1], lz = sGdHiliteDir[2];
+        float llen = sqrtf(lx * lx + ly * ly + lz * lz);
+        if (llen > 1e-6f) { lx /= llen; ly /= llen; lz /= llen; }
+        else { lx = 0.0f; ly = 0.5f; lz = 0.866f; }
+        float hx = lx, hy = ly, hz = lz + 1.0f;
+        float hlen = sqrtf(hx * hx + hy * hy + hz * hz);
+        if (hlen > 1e-6f) { hx /= hlen; hy /= hlen; hz /= hlen; }
+        else { hx = 0.0f; hy = 0.0f; hz = 1.0f; }
+
+        /* Orthonormal basis (R, U, H) */
+        float rx = hz, ry = 0.0f, rz = -hx;
+        float rlen = sqrtf(rx * rx + rz * rz);
+        if (rlen > 1e-6f) { rx /= rlen; rz /= rlen; }
+        else { rx = 1.0f; ry = 0.0f; rz = 0.0f; }
+        float ux = hy * rz - hz * ry;
+        float uy = hz * rx - hx * rz;
+        float uz = hx * ry - hy * rx;
+
+        /* Row-vector MV = Model * View */
+        float mv[3][3];
+        for (int r = 0; r < 3; r++) {
+            for (int c = 0; c < 3; c++) {
+                mv[r][c] = sGdModelMtxStack[sGdModelSP][r][0] * sGdViewMtx[0][c]
+                         + sGdModelMtxStack[sGdModelSP][r][1] * sGdViewMtx[1][c]
+                         + sGdModelMtxStack[sGdModelSP][r][2] * sGdViewMtx[2][c];
+            }
+        }
+        for (int i = 0; i < sGdBatchCount; i++) {
+            float nx = sGdBatchVerts[i].color_or_normal[0];
+            float ny = sGdBatchVerts[i].color_or_normal[1];
+            float nz = sGdBatchVerts[i].color_or_normal[2];
+            float vx = nx * mv[0][0] + ny * mv[1][0] + nz * mv[2][0];
+            float vy = nx * mv[0][1] + ny * mv[1][1] + nz * mv[2][1];
+            float vz = nx * mv[0][2] + ny * mv[1][2] + nz * mv[2][2];
+            float vlen = sqrtf(vx * vx + vy * vy + vz * vz);
+            if (vlen > 1e-6f) { vx /= vlen; vy /= vlen; vz /= vlen; }
+            float dz = vx * hx + vy * hy + vz * hz;
+            if (dz <= 0.0f) {
+                sGdBatchVerts[i].uv[0] = 0.5f;
+                sGdBatchVerts[i].uv[1] = 0.5f;
+            } else {
+                float dx = vx * rx + vy * ry + vz * rz;
+                float dy = vx * ux + vy * uy + vz * uz;
+                float u = 16.0f + dx * 15.5f;
+                float v = 16.0f - dy * 15.5f;
+                if (u < 0.5f) u = 0.5f; else if (u > 31.5f) u = 31.5f;
+                if (v < 0.5f) v = 0.5f; else if (v > 31.5f) v = 31.5f;
+                sGdBatchVerts[i].uv[0] = u;
+                sGdBatchVerts[i].uv[1] = v;
+            }
+        }
+
         const Gfx cc = gsDPSetCombineMode(G_CC_HILITERGBA, G_CC_HILITERGBA);
         mat.cc_w0 = cc.words.w0;
         mat.cc_w1 = cc.words.w1;
@@ -915,7 +967,7 @@ void gd_gl33_flush_batch(void) {
         rq_push_dynamic_tris_layered(sGdBatchVerts, (size_t)sGdBatchCount, &mat,
                                      sGdModelMtxStack[sGdModelSP],
                                      gd_texture_mario_face_shine, G_IM_FMT_IA, G_IM_SIZ_8b,
-                                     32, 32, G_TX_WRAP | G_TX_NOMIRROR, G_TX_WRAP | G_TX_NOMIRROR,
+                                     32, 32, G_TX_CLAMP, G_TX_CLAMP,
                                      true, sGdRenderLayer);
     } else {
         const Gfx cc = gsDPSetCombineMode(G_CC_SHADE, G_CC_SHADE);
@@ -1267,6 +1319,7 @@ void branch_cur_dl_to_num(s32 dlNum) {
     gd_gl33_flush_batch();
     sGdShineActive = m->is_shine;
     memcpy(sGdPrimCol, m->prim_col, 4);
+    memcpy(sGdHiliteDir, m->hilite_dir, sizeof(sGdHiliteDir));
     sGdActiveLights = m->lights;
     sGdLightsDirty = true;
 }
@@ -2034,15 +2087,19 @@ void func_801A0478(s32 idx, // material GdDl number; offsets into hilite array
                    struct GdColour *colour // light color
 ) {
     UNUSED struct ObjCamera *unused_cam = cam;
-    UNUSED struct GdVec3f *unused_arg4 = arg4;
     if (idx > 0 && idx < MAX_GD_DLS) {
-        s32 r = (s32)(colour->r * 255.0f);
-        s32 g = (s32)(colour->g * 255.0f);
-        s32 b = (s32)(colour->b * 255.0f);
+        s32 r = (s32)(colour->r * 180.0f);
+        s32 g = (s32)(colour->g * 180.0f);
+        s32 b = (s32)(colour->b * 180.0f);
         sGdGL33Mtls[idx].prim_col[0] = (uint8_t)gd_clamp_s32(r, 0, 255);
         sGdGL33Mtls[idx].prim_col[1] = (uint8_t)gd_clamp_s32(g, 0, 255);
         sGdGL33Mtls[idx].prim_col[2] = (uint8_t)gd_clamp_s32(b, 0, 255);
         sGdGL33Mtls[idx].prim_col[3] = 255;
+        if (arg4 != NULL) {
+            sGdGL33Mtls[idx].hilite_dir[0] = arg4->x;
+            sGdGL33Mtls[idx].hilite_dir[1] = arg4->y;
+            sGdGL33Mtls[idx].hilite_dir[2] = arg4->z;
+        }
     }
 }
 
@@ -2091,9 +2148,12 @@ s32 func_801A086C(s32 id, struct GdColour *colour, s32 material) {
             float dx = (float)gd_clamp_s32((s32)sLightDirections[i].x, -127, 127);
             float dy = (float)gd_clamp_s32((s32)sLightDirections[i].y, -127, 127);
             float dz = (float)gd_clamp_s32((s32)sLightDirections[i].z, -127, 127);
-            rl.dirs[i][0] = dx * (1.0f / 127.0f);
-            rl.dirs[i][1] = dy * (1.0f / 127.0f);
-            rl.dirs[i][2] = dz * (1.0f / 127.0f);
+            float len = sqrtf(dx * dx + dy * dy + dz * dz);
+            if (len > 0.0f) {
+                rl.dirs[i][0] = dx / len;
+                rl.dirs[i][1] = dy / len;
+                rl.dirs[i][2] = dz / len;
+            }
         }
     }
 

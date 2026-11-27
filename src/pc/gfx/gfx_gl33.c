@@ -817,11 +817,17 @@ static void precompute_mat_lights(const StaticMaterial *m, bool *out_has,
     *out_has = has;
     if (!has) return;
     for (int i = 0; i < 2; i++) {
-        /* N64 RSP does NOT normalize light direction vectors: signed 8-bit [-128..127] is scaled by 1/127.
-         * Normalizing (e.g. (40,40,40) -> length 1.0 instead of 0.545) overexposes all 3D models by ~1.83x. */
-        out_dirs[i][0] = (float)m->light_dirs[i][0] * (1.0f / 127.0f);
-        out_dirs[i][1] = (float)m->light_dirs[i][1] * (1.0f / 127.0f);
-        out_dirs[i][2] = (float)m->light_dirs[i][2] * (1.0f / 127.0f);
+        float dx = (float)m->light_dirs[i][0];
+        float dy = (float)m->light_dirs[i][1];
+        float dz = (float)m->light_dirs[i][2];
+        float len2 = dx * dx + dy * dy + dz * dz;
+        if (len2 > 1e-8f) {
+            float inv = 1.0f / sqrtf(len2);
+            dx *= inv; dy *= inv; dz *= inv;
+        }
+        out_dirs[i][0] = dx;
+        out_dirs[i][1] = dy;
+        out_dirs[i][2] = dz;
         out_dirs[i][3] = 0.0f;
         out_cols[i][0] = m->light_cols[i][0] * (1.0f / 255.0f);
         out_cols[i][1] = m->light_cols[i][1] * (1.0f / 255.0f);
