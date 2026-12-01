@@ -100,7 +100,7 @@ const SDL_Scancode scancode_rmapping_nonextended[][2] = {
     {SDL_SCANCODE_KP_MULTIPLY, SDL_SCANCODE_PRINTSCREEN}
 };
 
-#define IS_FULLSCREEN() ((SDL_GetWindowFlags(wnd) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP)) != 0)
+#define IS_FULLSCREEN() ((SDL_GetWindowFlags(wnd) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0)
 
 static void gfx_sdl_set_fullscreen(void) {
     if (configWindow.reset)
@@ -108,15 +108,7 @@ static void gfx_sdl_set_fullscreen(void) {
     if (configWindow.fullscreen == IS_FULLSCREEN())
         return;
     if (configWindow.fullscreen) {
-        SDL_DisplayMode dm;
-        int disp = SDL_GetWindowDisplayIndex(wnd);
-        if (disp < 0) disp = 0;
-        if (SDL_GetDesktopDisplayMode(disp, &dm) == 0) {
-            SDL_SetWindowDisplayMode(wnd, &dm);
-        }
-        if (SDL_SetWindowFullscreen(wnd, SDL_WINDOW_FULLSCREEN) != 0) {
-            SDL_SetWindowFullscreen(wnd, SDL_WINDOW_FULLSCREEN_DESKTOP);
-        }
+        SDL_SetWindowFullscreen(wnd, SDL_WINDOW_FULLSCREEN_DESKTOP);
         SDL_ShowCursor(SDL_DISABLE);
     } else {
         SDL_SetWindowFullscreen(wnd, 0);
