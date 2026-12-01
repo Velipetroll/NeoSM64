@@ -18,6 +18,7 @@
 #include "../pc_main.h"
 #include "../configfile.h"
 #include "../cliopts.h"
+#include "../perf_profiler.h"
 
 #include "src/pc/controller/controller_keyboard.h"
 
@@ -340,7 +341,9 @@ static void gfx_sdl_swap_buffers_end(void) {
     // with frame pacing going up and down depending on hardware performance.
     // Sleep off any remaining time to make the main loop iteration be called at a consistent frane rate.
     // We do this after our swap, because it actually will take the time to swap into account.
+    uint64_t t0 = perf_now_ticks();
     sync_framerate_with_timer();
+    g_perf_cur.pace_sleep_us = perf_ticks_to_us(perf_now_ticks() - t0);
 }
 
 static double gfx_sdl_get_time(void) {

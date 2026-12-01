@@ -82,3 +82,5 @@ sm64config.txt
 # macOS bullcrap directory settings file thats autocreated
 .DS_Store
 *.png
+perf_profile.csv
+perf_summary.txt

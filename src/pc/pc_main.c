@@ -21,6 +21,7 @@
 #include "pc_main.h"
 #include "cliopts.h"
 #include "configfile.h"
+#include "perf_profiler.h"
 #include "controller/controller_api.h"
 #include "controller/controller_keyboard.h"
 #include "fs/fs.h"
@@ -51,6 +52,7 @@ static struct GfxWindowManagerAPI *wm_api;
 
 extern void thread5_game_loop(void *arg);
 extern void create_next_audio_buffer(s16 *samples, u32 num_samples);
+extern s16 gCurrLevelNum;
 void game_loop_one_iteration(void);
 
 void dispatch_audio_sptask(struct SPTask *spTask) {
@@ -79,6 +81,8 @@ void send_display_list(struct SPTask *spTask) {
 #endif
 
 static void run_one_logic_tick(void) {
+    g_perf_cur.had_logic_tick = 1;
+    uint64_t t0 = perf_now_ticks();
     const f32 master_mod = (f32)configMasterVolume / 127.0f;
     set_sequence_player_volume(SEQ_PLAYER_LEVEL, (f32)configMusicVolume / 127.0f * master_mod);
     set_sequence_player_volume(SEQ_PLAYER_SFX, (f32)configSfxVolume / 127.0f * master_mod);
@@ -86,6 +90,8 @@ static void run_one_logic_tick(void) {
 
     game_loop_one_iteration();
     thread6_rumble_loop(NULL);
+    uint64_t t1 = perf_now_ticks();
+    g_perf_ticks_logic += (t1 - t0);
 
     int samples_left = audio_api->buffered();
     u32 num_audio_samples = samples_left < audio_api->get_desired_buffered() ? SAMPLES_HIGH : SAMPLES_LOW;
@@ -95,6 +101,7 @@ static void run_one_logic_tick(void) {
     }
 
     audio_api->play((u8 *)audio_buffer, 2 * num_audio_samples * 4);
+    g_perf_ticks_audio += (perf_now_ticks() - t1);
 }
 
 void produce_one_frame(void) {
@@ -102,7 +109,10 @@ void produce_one_frame(void) {
     static double s_accum = 0.0;
     const double logic_dt = 1.0 / LOGIC_FRAMERATE;
 
+    perf_profiler_begin_frame();
+    uint64_t t_ev0 = perf_now_ticks();
     gfx_start_frame();
+    g_perf_cur.events_us = perf_ticks_to_us(perf_now_ticks() - t_ev0);
 
     if (!configInterpolation) {
         s_last_time = -1.0;
@@ -110,6 +120,10 @@ void produce_one_frame(void) {
         run_one_logic_tick();
         gfx_render_frame_ex(1.0f);
         gfx_end_frame();
+        perf_profiler_end_frame(gCurrLevelNum, (uint16_t)gfx_current_dimensions.width,
+                                (uint16_t)gfx_current_dimensions.height, (uint8_t)configMSAA,
+                                (uint8_t)configFiltering, (uint8_t)configInterpFps,
+                                (uint8_t)configWindow.vsync);
         return;
     }
 
@@ -118,6 +132,10 @@ void produce_one_frame(void) {
         run_one_logic_tick();
         gfx_render_frame_ex(1.0f);
         gfx_end_frame();
+        perf_profiler_end_frame(gCurrLevelNum, (uint16_t)gfx_current_dimensions.width,
+                                (uint16_t)gfx_current_dimensions.height, (uint8_t)configMSAA,
+                                (uint8_t)configFiltering, (uint8_t)configInterpFps,
+                                (uint8_t)configWindow.vsync);
         return;
     }
 
@@ -148,6 +166,10 @@ void produce_one_frame(void) {
 
     gfx_render_frame_ex(alpha);
     gfx_end_frame();
+    perf_profiler_end_frame(gCurrLevelNum, (uint16_t)gfx_current_dimensions.width,
+                            (uint16_t)gfx_current_dimensions.height, (uint8_t)configMSAA,
+                            (uint8_t)configFiltering, (uint8_t)configInterpFps,
+                            (uint8_t)configWindow.vsync);
 }
 
 void audio_shutdown(void) {
@@ -158,6 +180,7 @@ void audio_shutdown(void) {
 }
 
 void game_deinit(void) {
+    perf_profiler_shutdown();
 #ifdef DISCORDRPC
     discord_shutdown();
 #endif
@@ -238,6 +261,7 @@ void main_func(void) {
     ;
 
     gfx_init(wm_api, NULL, window_title);
+    perf_profiler_init();
     wm_api->set_keyboard_callbacks(keyboard_on_key_down, keyboard_on_key_up, keyboard_on_all_keys_up);
 
     #if defined(AAPI_SDL1) || defined(AAPI_SDL2)

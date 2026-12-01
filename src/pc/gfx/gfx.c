@@ -6,6 +6,9 @@
 #include "gfx.h"
 #include "../platform.h"
 #include "../configfile.h"
+#if !defined(GFX_BAKER_ONLY) && !defined(GFX_STANDALONE_TEST)
+#include "../perf_profiler.h"
+#endif
 
 /* ============================================================================
  * 1. Pre-Baked Mesh Lookup & GPU Mesh/Texture Cache (mesh_cache)
@@ -1318,6 +1321,9 @@ static int rq_ensure_2d_hash(const RQFrame *prev) {
 
 static const RQCmd *find_prev_cmd(const RQFrame *prev, uint64_t key, RQCmdType type) {
     if (!prev || key == 0) return NULL;
+#if !defined(GFX_BAKER_ONLY) && !defined(GFX_STANDALONE_TEST)
+    g_perf_cur.prev_cmd_lookups++;
+#endif
     int h_idx = rq_ensure_3d_hash(prev);
     if (h_idx < 0) return NULL;
     uint16_t gen = s_prev_gen[h_idx];
@@ -1334,6 +1340,9 @@ static const RQCmd *find_prev_cmd(const RQFrame *prev, uint64_t key, RQCmdType t
 
 static const RQ2DCmd *find_prev_2d_cmd(const RQFrame *prev, uint64_t key, RQ2DCmdType type) {
     if (!prev || key == 0) return NULL;
+#if !defined(GFX_BAKER_ONLY) && !defined(GFX_STANDALONE_TEST)
+    g_perf_cur.prev_cmd_lookups++;
+#endif
     int h_idx = rq_ensure_2d_hash(prev);
     if (h_idx < 0) return NULL;
     uint16_t gen = s_prev_2d_gen[h_idx];
@@ -1769,6 +1778,7 @@ void gfx_render_frame_ex(float alpha) {
     }
     dropped_frame = false;
 
+    uint64_t t_begin = perf_now_ticks();
     r_begin_frame(gfx_current_dimensions.width, gfx_current_dimensions.height);
     if (s_has_curr_frame) {
         const RQFrame *exec_curr = NULL;
@@ -1795,12 +1805,23 @@ void gfx_render_frame_ex(float alpha) {
         if (cc[0] != 0.0f || cc[1] != 0.0f || cc[2] != 0.0f || cc[3] != 1.0f) {
             r_clear_color(cc[0], cc[1], cc[2], cc[3]);
         }
+        uint64_t t_3d0 = perf_now_ticks();
+        g_perf_cur.gl_begin_us = perf_ticks_to_us(t_3d0 - t_begin);
         rq_execute_frame(exec_curr, exec_prev, sub_alpha, full_prev, alpha);
+        uint64_t t_2d0 = perf_now_ticks();
+        g_perf_cur.rq_3d_us = perf_ticks_to_us(t_2d0 - t_3d0);
         rq_execute_2d_frame(exec_curr, exec_prev, sub_alpha, full_prev, alpha);
+        g_perf_cur.rq_2d_us = perf_ticks_to_us(perf_now_ticks() - t_2d0);
+    } else {
+        g_perf_cur.gl_begin_us = perf_ticks_to_us(perf_now_ticks() - t_begin);
     }
 
+    uint64_t t_end0 = perf_now_ticks();
     r_end_frame();
+    uint64_t t_swap0 = perf_now_ticks();
+    g_perf_cur.gl_end_blit_us = perf_ticks_to_us(t_swap0 - t_end0);
     gfx_wapi->swap_buffers_begin();
+    g_perf_cur.gl_swap_us = perf_ticks_to_us(perf_now_ticks() - t_swap0);
 }
 
 void gfx_render_frame(void) {
