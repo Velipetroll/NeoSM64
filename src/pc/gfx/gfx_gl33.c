@@ -225,8 +225,9 @@ bool gl33_load_functions(void) {
 #define MAX_SHADERS      256
 #define SHADER_HASH_LEN  512
 #define SHADER_HASH_MASK (SHADER_HASH_LEN - 1u)
-#define UBO_RING_SLOTS   4096
-#define GL33_RING_FRAMES 4u
+#define UBO_RING_SLOTS   1024
+#define GL33_RING_FRAMES 16u
+#define GL33_RING_HALVES 2u
 
 typedef struct {
     uint32_t shader_id;
@@ -779,7 +780,7 @@ static struct {
     bool has_anisotropy;
     float max_anisotropy;
     bool use_persistent_buffers;
-    GLsync ring_fences[GL33_RING_FRAMES];
+    GLsync ring_fences[GL33_RING_HALVES];
     uint32_t ring_idx;
     GLuint dyn_vao;
     GLuint dyn_vbo;
@@ -791,7 +792,7 @@ static struct {
 } r_state;
 
 #define GL33_BATCH_MAX_VERTS 8192u
-#define GL33_DYN_VERTS_PER_SLICE 65536u
+#define GL33_DYN_VERTS_PER_SLICE 16384u
 
 static struct {
     RenderVertex verts[GL33_BATCH_MAX_VERTS];
@@ -1220,7 +1221,7 @@ void r_shutdown(void) {
     bg_precache_shutdown();
 #endif
     s_dyn_batch.count = 0;
-    for (uint32_t i = 0; i < GL33_RING_FRAMES; i++) {
+    for (uint32_t i = 0; i < GL33_RING_HALVES; i++) {
         if (r_state.ring_fences[i] && pfn_glDeleteSync) {
             pfn_glDeleteSync(r_state.ring_fences[i]);
             r_state.ring_fences[i] = NULL;
@@ -1250,13 +1251,17 @@ void r_begin_frame_clear(uint32_t width, uint32_t height, float r, float g, floa
     r_state.target_fbo = 0;
 
     if (r_state.use_persistent_buffers) {
-        GLsync fence = r_state.ring_fences[r_state.ring_idx];
-        if (fence) {
-            if (pfn_glClientWaitSync(fence, 0, 0) == GL_TIMEOUT_EXPIRED) {
-                pfn_glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ULL);
+        const uint32_t half_len = GL33_RING_FRAMES / GL33_RING_HALVES;
+        if ((r_state.ring_idx % half_len) == 0u) {
+            uint32_t half_idx = r_state.ring_idx / half_len;
+            GLsync fence = r_state.ring_fences[half_idx];
+            if (fence) {
+                if (pfn_glClientWaitSync(fence, 0, 0) == GL_TIMEOUT_EXPIRED) {
+                    pfn_glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ULL);
+                }
+                pfn_glDeleteSync(fence);
+                r_state.ring_fences[half_idx] = NULL;
             }
-            pfn_glDeleteSync(fence);
-            r_state.ring_fences[r_state.ring_idx] = NULL;
         }
         gl33_shaders_begin_slice(r_state.ring_idx);
         r_state.dyn_vbo_cursor = (size_t)r_state.ring_idx * r_state.dyn_vbo_slice_bytes;
@@ -1366,7 +1371,11 @@ void r_end_frame(void) {
     bg_precache_pump_uploads();
 #endif
     if (r_state.use_persistent_buffers) {
-        r_state.ring_fences[r_state.ring_idx] = pfn_glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        const uint32_t half_len = GL33_RING_FRAMES / GL33_RING_HALVES;
+        if ((r_state.ring_idx % half_len) == (half_len - 1u)) {
+            uint32_t half_idx = r_state.ring_idx / half_len;
+            r_state.ring_fences[half_idx] = pfn_glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        }
         r_state.ring_idx = (r_state.ring_idx + 1u) & (GL33_RING_FRAMES - 1u);
     }
 }
