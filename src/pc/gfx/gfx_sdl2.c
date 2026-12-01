@@ -100,7 +100,7 @@ const SDL_Scancode scancode_rmapping_nonextended[][2] = {
     {SDL_SCANCODE_KP_MULTIPLY, SDL_SCANCODE_PRINTSCREEN}
 };
 
-#define IS_FULLSCREEN() ((SDL_GetWindowFlags(wnd) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0)
+#define IS_FULLSCREEN() ((SDL_GetWindowFlags(wnd) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP)) != 0)
 
 static void gfx_sdl_set_fullscreen(void) {
     if (configWindow.reset)
@@ -108,13 +108,22 @@ static void gfx_sdl_set_fullscreen(void) {
     if (configWindow.fullscreen == IS_FULLSCREEN())
         return;
     if (configWindow.fullscreen) {
-        SDL_SetWindowFullscreen(wnd, SDL_WINDOW_FULLSCREEN_DESKTOP);
+        SDL_DisplayMode dm;
+        int disp = SDL_GetWindowDisplayIndex(wnd);
+        if (disp < 0) disp = 0;
+        if (SDL_GetDesktopDisplayMode(disp, &dm) == 0) {
+            SDL_SetWindowDisplayMode(wnd, &dm);
+        }
+        if (SDL_SetWindowFullscreen(wnd, SDL_WINDOW_FULLSCREEN) != 0) {
+            SDL_SetWindowFullscreen(wnd, SDL_WINDOW_FULLSCREEN_DESKTOP);
+        }
         SDL_ShowCursor(SDL_DISABLE);
     } else {
         SDL_SetWindowFullscreen(wnd, 0);
         SDL_ShowCursor(SDL_ENABLE);
         configWindow.exiting_fullscreen = true;
     }
+    SDL_GL_SetSwapInterval(configWindow.vsync);
 }
 
 static void gfx_sdl_refresh_dimensions(void) {
@@ -158,8 +167,13 @@ static void gfx_sdl_init(const char *window_title) {
 #ifdef _WIN32
     timeBeginPeriod(1);
 #endif
+    SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0");
     SDL_Init(SDL_INIT_VIDEO);
 
+    SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
+    SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8);
+    SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
+    SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 0);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
