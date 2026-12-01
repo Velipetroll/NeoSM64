@@ -45,6 +45,7 @@
  * ============================================================================ */
 
 static const GUID kIID_IDXGIDevice     = {0x54ec77fa, 0x1377, 0x44e6, {0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}};
+static const GUID kIID_IDXGIDevice1    = {0x77db970f, 0x6276, 0x48ba, {0xba, 0x28, 0x07, 0x01, 0x43, 0xb4, 0x39, 0x2c}};
 static const GUID kIID_IDXGIFactory2   = {0x50c83a1c, 0xe072, 0x4c48, {0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0}};
 static const GUID kIID_IDXGIFactory5   = {0x7632e1f5, 0xee65, 0x4dca, {0x87, 0xfd, 0x84, 0xcd, 0x75, 0xf8, 0x83, 0x8d}};
 static const GUID kIID_ID3D11Texture2D = {0x6f15aaf2, 0xd208, 0x4e89, {0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}};
@@ -175,6 +176,8 @@ static struct {
     IDXGISwapChain1 *swapchain;
     bool allow_tearing;
     UINT swap_flags;
+    UINT swap_buf_count;
+    bool sm5_supported;
 
     ID3D11Texture2D *backbuf_tex;
     ID3D11RenderTargetView *backbuf_rtv;
@@ -452,8 +455,14 @@ static D3D11ShaderEntry *create_shader(uint32_t shader_id) {
         c_a[i]   = (shader_id >> (12 + i * 3)) & 7;
     }
 
-    len += snprintf(hlsl + len, sizeof(hlsl) - len,
-        "float4 PSMain(PSIn input) : SV_Target {\n");
+    if (d3d.sm5_supported && !opt_tex_edge) {
+        len += snprintf(hlsl + len, sizeof(hlsl) - len,
+            "[earlydepthstencil]\n"
+            "float4 PSMain(PSIn input) : SV_Target {\n");
+    } else {
+        len += snprintf(hlsl + len, sizeof(hlsl) - len,
+            "float4 PSMain(PSIn input) : SV_Target {\n");
+    }
     if (use_tex0) {
         len += snprintf(hlsl + len, sizeof(hlsl) - len,
             opt_three_pt
@@ -497,9 +506,11 @@ static D3D11ShaderEntry *create_shader(uint32_t shader_id) {
         "    return float4(rgb, alpha);\n"
         "}\n");
 
+    const char *vs_target = d3d.sm5_supported ? "vs_5_0" : "vs_4_0";
+    const char *ps_target = d3d.sm5_supported ? "ps_5_0" : "ps_4_0";
     ID3DBlob *vs_blob = NULL, *ps_blob = NULL, *err_blob = NULL;
     HRESULT hr = d3d.pfn_D3DCompile(hlsl, strlen(hlsl), "sm64_d3d11.hlsl", NULL, NULL,
-                                    "VSMain", "vs_4_0", D3D11_COMPILE_OPT_LEVEL3, 0,
+                                    "VSMain", vs_target, D3D11_COMPILE_OPT_LEVEL3, 0,
                                     &vs_blob, &err_blob);
     if (FAILED(hr) || !vs_blob) {
         const char *msg = err_blob ? (const char *)ID3D10Blob_GetBufferPointer(err_blob) : "unknown";
@@ -508,7 +519,7 @@ static D3D11ShaderEntry *create_shader(uint32_t shader_id) {
     if (err_blob) { ID3D10Blob_Release(err_blob); err_blob = NULL; }
 
     hr = d3d.pfn_D3DCompile(hlsl, strlen(hlsl), "sm64_d3d11.hlsl", NULL, NULL,
-                            "PSMain", "ps_4_0", D3D11_COMPILE_OPT_LEVEL3, 0,
+                            "PSMain", ps_target, D3D11_COMPILE_OPT_LEVEL3, 0,
                             &ps_blob, &err_blob);
     if (FAILED(hr) || !ps_blob) {
         const char *msg = err_blob ? (const char *)ID3D10Blob_GetBufferPointer(err_blob) : "unknown";
@@ -1009,7 +1020,7 @@ static void resize_swapchain(uint32_t width, uint32_t height) {
     if (width == 0 || height == 0) return;
     if (width == d3d.width && height == d3d.height && d3d.backbuf_rtv) return;
     destroy_swap_targets();
-    HRESULT hr = IDXGISwapChain1_ResizeBuffers(d3d.swapchain, 3, width, height,
+    HRESULT hr = IDXGISwapChain1_ResizeBuffers(d3d.swapchain, d3d.swap_buf_count, width, height,
                                                DXGI_FORMAT_R8G8B8A8_UNORM, d3d.swap_flags);
     if (FAILED(hr)) {
         sys_fatal("D3D11 ResizeBuffers(%u, %u) failed (0x%08lx)", width, height, (unsigned long)hr);
@@ -1066,19 +1077,22 @@ void r_init(uint32_t width, uint32_t height) {
 
     D3D_FEATURE_LEVEL fl_req[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
     D3D_FEATURE_LEVEL fl_got = D3D_FEATURE_LEVEL_11_0;
-    HRESULT hr = pfnCreateDev(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0,
+    UINT dev_flags = D3D11_CREATE_DEVICE_SINGLETHREADED;
+    HRESULT hr = pfnCreateDev(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, dev_flags,
                               fl_req, 2, D3D11_SDK_VERSION,
                               &d3d.device, &fl_got, &d3d.ctx);
     if (FAILED(hr)) {
-        hr = pfnCreateDev(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0,
+        hr = pfnCreateDev(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, dev_flags,
                           &fl_req[1], 1, D3D11_SDK_VERSION,
                           &d3d.device, &fl_got, &d3d.ctx);
     }
     if (FAILED(hr) || !d3d.device || !d3d.ctx) {
         sys_fatal("D3D11CreateDevice failed (0x%08lx)", (unsigned long)hr);
     }
+    d3d.sm5_supported = (fl_got >= D3D_FEATURE_LEVEL_11_0);
 
     IDXGIDevice *dxgi_dev = NULL;
+    IDXGIDevice1 *dxgi_dev1 = NULL;
     IDXGIAdapter *adapter = NULL;
     IDXGIFactory2 *factory2 = NULL;
     IDXGIFactory5 *factory5 = NULL;
@@ -1086,6 +1100,10 @@ void r_init(uint32_t width, uint32_t height) {
 
     hr = ID3D11Device_QueryInterface(d3d.device, &kIID_IDXGIDevice, (void **)&dxgi_dev);
     if (FAILED(hr)) sys_fatal("QueryInterface(IDXGIDevice) failed");
+    if (SUCCEEDED(ID3D11Device_QueryInterface(d3d.device, &kIID_IDXGIDevice1, (void **)&dxgi_dev1)) && dxgi_dev1) {
+        IDXGIDevice1_SetMaximumFrameLatency(dxgi_dev1, 4);
+        IDXGIDevice1_Release(dxgi_dev1);
+    }
     hr = IDXGIDevice_GetAdapter(dxgi_dev, &adapter);
     IDXGIDevice_Release(dxgi_dev);
     if (FAILED(hr)) sys_fatal("IDXGIDevice::GetAdapter failed");
@@ -1109,6 +1127,7 @@ void r_init(uint32_t width, uint32_t height) {
     }
     d3d.allow_tearing = (tearing == TRUE);
     d3d.swap_flags = d3d.allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
+    d3d.swap_buf_count = 4;
 
     DXGI_SWAP_CHAIN_DESC1 scd;
     memset(&scd, 0, sizeof(scd));
@@ -1119,7 +1138,7 @@ void r_init(uint32_t width, uint32_t height) {
     scd.SampleDesc.Count = 1;
     scd.SampleDesc.Quality = 0;
     scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    scd.BufferCount = 3;
+    scd.BufferCount = d3d.swap_buf_count;
     scd.Scaling = DXGI_SCALING_STRETCH;
     scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
@@ -1131,8 +1150,9 @@ void r_init(uint32_t width, uint32_t height) {
         /* Fallback without tearing / flip-discard on older Windows 7/8 */
         d3d.allow_tearing = false;
         d3d.swap_flags = 0;
+        d3d.swap_buf_count = 2;
         scd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-        scd.BufferCount = 2;
+        scd.BufferCount = d3d.swap_buf_count;
         scd.Flags = 0;
         hr = IDXGIFactory2_CreateSwapChainForHwnd(factory2, (IUnknown *)d3d.device, hwnd,
                                                   &scd, NULL, NULL, &d3d.swapchain);
@@ -1315,12 +1335,14 @@ void r_begin_frame_clear(uint32_t width, uint32_t height, float r, float g, floa
         d3d.msaa_active_this_frame = true;
         ID3D11DeviceContext_OMSetRenderTargets(d3d.ctx, 1, &d3d.msaa_rtv, d3d.msaa_dsv);
         ID3D11DeviceContext_ClearRenderTargetView(d3d.ctx, d3d.msaa_rtv, clear_col);
-        ID3D11DeviceContext_ClearDepthStencilView(d3d.ctx, d3d.msaa_dsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
+        ID3D11DeviceContext_ClearDepthStencilView(d3d.ctx, d3d.msaa_dsv,
+                                                  D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
     } else {
         d3d.msaa_active_this_frame = false;
         ID3D11DeviceContext_OMSetRenderTargets(d3d.ctx, 1, &d3d.backbuf_rtv, d3d.depth_dsv);
         ID3D11DeviceContext_ClearRenderTargetView(d3d.ctx, d3d.backbuf_rtv, clear_col);
-        ID3D11DeviceContext_ClearDepthStencilView(d3d.ctx, d3d.depth_dsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
+        ID3D11DeviceContext_ClearDepthStencilView(d3d.ctx, d3d.depth_dsv,
+                                                  D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
     }
 
     if (d3d.cur_scissor_on) {

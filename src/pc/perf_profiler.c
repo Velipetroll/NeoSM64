@@ -74,6 +74,8 @@ void perf_profiler_begin_frame(void) {
     s_frame_start_ticks = perf_now_ticks();
 }
 
+static void perf_profiler_flush_internal(bool write_csv);
+
 void perf_profiler_end_frame(int16_t level_num, uint16_t width, uint16_t height,
                              uint8_t msaa, uint8_t filter, uint8_t interp_fps_cfg, uint8_t vsync) {
     if (!s_inited) return;
@@ -102,10 +104,10 @@ void perf_profiler_end_frame(int16_t level_num, uint16_t width, uint16_t height,
         s_samples[s_sample_count++] = g_perf_cur;
     }
 
-    /* Flush summary every 5 seconds so data is preserved even on hard close */
-    if ((now - s_last_flush_ticks) >= s_perf_freq * 5ULL) {
+    /* Flush summary every 10 seconds (CSV written on shutdown to avoid mid-run I/O spikes) */
+    if ((now - s_last_flush_ticks) >= s_perf_freq * 10ULL) {
         s_last_flush_ticks = now;
-        perf_profiler_flush();
+        perf_profiler_flush_internal(false);
     }
 }
 
@@ -229,39 +231,41 @@ static void write_group_summary(FILE *fp, const char *label, const PerfFrameSamp
     free(renders);
 }
 
-void perf_profiler_flush(void) {
+static void perf_profiler_flush_internal(bool write_csv) {
     if (s_sample_count == 0) return;
 
-    FILE *csv = fopen("perf_profile.csv", "w");
-    if (csv) {
-        fprintf(csv,
-            "frame_idx,level_num,width,height,msaa,filter,interp_fps_cfg,vsync,had_logic_tick,"
-            "total_us,events_us,logic_us,audio_us,gl_begin_us,rq_3d_us,rq_2d_us,"
-            "gl_static_us,gl_dyn_us,gl_quad2d_us,gl_end_blit_us,gl_swap_us,pace_sleep_us,"
-            "draw_static_meshes,draw_static_submeshes,draw_dyn_calls,draw_dyn_verts,draw_quad2d_calls,"
-            "shader_switches,tex_binds,vao_binds,ubo_uploads,ubo_orphans,vbo_uploads,vbo_orphans,"
-            "state_changes,prev_cmd_lookups\n");
-        for (uint32_t i = 0; i < s_sample_count; i++) {
-            const PerfFrameSample *s = &s_samples[i];
+    if (write_csv) {
+        FILE *csv = fopen("perf_profile.csv", "w");
+        if (csv) {
             fprintf(csv,
-                "%u,%d,%u,%u,%u,%u,%u,%u,%u,"
-                "%u,%u,%u,%u,%u,%u,%u,"
-                "%u,%u,%u,%u,%u,%u,"
-                "%u,%u,%u,%u,%u,"
-                "%u,%u,%u,%u,%u,%u,%u,"
-                "%u,%u\n",
-                s->frame_idx, (int)s->level_num, s->width, s->height, s->msaa, s->filter,
-                s->interp_fps_cfg, s->vsync, s->had_logic_tick,
-                s->total_us, s->events_us, s->logic_us, s->audio_us, s->gl_begin_us,
-                s->rq_3d_us, s->rq_2d_us, s->gl_static_us, s->gl_dyn_us, s->gl_quad2d_us,
-                s->gl_end_blit_us, s->gl_swap_us, s->pace_sleep_us,
-                s->draw_static_meshes, s->draw_static_submeshes, s->draw_dyn_calls,
-                s->draw_dyn_verts, s->draw_quad2d_calls,
-                s->shader_switches, s->tex_binds, s->vao_binds, s->ubo_uploads,
-                s->ubo_orphans, s->vbo_uploads, s->vbo_orphans,
-                s->state_changes, s->prev_cmd_lookups);
+                "frame_idx,level_num,width,height,msaa,filter,interp_fps_cfg,vsync,had_logic_tick,"
+                "total_us,events_us,logic_us,audio_us,gl_begin_us,rq_3d_us,rq_2d_us,"
+                "gl_static_us,gl_dyn_us,gl_quad2d_us,gl_end_blit_us,gl_swap_us,pace_sleep_us,"
+                "draw_static_meshes,draw_static_submeshes,draw_dyn_calls,draw_dyn_verts,draw_quad2d_calls,"
+                "shader_switches,tex_binds,vao_binds,ubo_uploads,ubo_orphans,vbo_uploads,vbo_orphans,"
+                "state_changes,prev_cmd_lookups\n");
+            for (uint32_t i = 0; i < s_sample_count; i++) {
+                const PerfFrameSample *s = &s_samples[i];
+                fprintf(csv,
+                    "%u,%d,%u,%u,%u,%u,%u,%u,%u,"
+                    "%u,%u,%u,%u,%u,%u,%u,"
+                    "%u,%u,%u,%u,%u,%u,"
+                    "%u,%u,%u,%u,%u,"
+                    "%u,%u,%u,%u,%u,%u,%u,"
+                    "%u,%u\n",
+                    s->frame_idx, (int)s->level_num, s->width, s->height, s->msaa, s->filter,
+                    s->interp_fps_cfg, s->vsync, s->had_logic_tick,
+                    s->total_us, s->events_us, s->logic_us, s->audio_us, s->gl_begin_us,
+                    s->rq_3d_us, s->rq_2d_us, s->gl_static_us, s->gl_dyn_us, s->gl_quad2d_us,
+                    s->gl_end_blit_us, s->gl_swap_us, s->pace_sleep_us,
+                    s->draw_static_meshes, s->draw_static_submeshes, s->draw_dyn_calls,
+                    s->draw_dyn_verts, s->draw_quad2d_calls,
+                    s->shader_switches, s->tex_binds, s->vao_binds, s->ubo_uploads,
+                    s->ubo_orphans, s->vbo_uploads, s->vbo_orphans,
+                    s->state_changes, s->prev_cmd_lookups);
+            }
+            fclose(csv);
         }
-        fclose(csv);
     }
 
     FILE *sum = fopen("perf_summary.txt", "w");
@@ -300,7 +304,11 @@ void perf_profiler_flush(void) {
     }
 }
 
+void perf_profiler_flush(void) {
+    perf_profiler_flush_internal(true);
+}
+
 void perf_profiler_shutdown(void) {
-    perf_profiler_flush();
+    perf_profiler_flush_internal(true);
     s_inited = false;
 }
