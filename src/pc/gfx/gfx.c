@@ -1778,13 +1778,12 @@ void gfx_render_frame_ex(float alpha) {
     }
     dropped_frame = false;
 
-    uint64_t t_begin = perf_now_ticks();
-    r_begin_frame(gfx_current_dimensions.width, gfx_current_dimensions.height);
+    float cc[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    const RQFrame *exec_curr = NULL;
+    const RQFrame *exec_prev = NULL;
+    const RQFrame *full_prev = s_has_prev_frame ? &s_rq_frames[s_rq_prev_idx] : NULL;
+    float sub_alpha = 1.0f;
     if (s_has_curr_frame) {
-        const RQFrame *exec_curr = NULL;
-        const RQFrame *exec_prev = NULL;
-        const RQFrame *full_prev = s_has_prev_frame ? &s_rq_frames[s_rq_prev_idx] : NULL;
-        float sub_alpha = 1.0f;
         if (alpha < 0.0f) alpha = 0.0f;
         if (alpha > 1.0f) alpha = 1.0f;
         rq_select_subframes(alpha, &exec_curr, &exec_prev, &sub_alpha);
@@ -1795,31 +1794,38 @@ void gfx_render_frame_ex(float alpha) {
             cc_prev = NULL;
             cc_alpha = 1.0f;
         }
-        float cc[4];
         memcpy(cc, exec_curr->clear_col, sizeof(cc));
         if (exec_curr->has_explicit_clear_mid && cc_prev && cc_alpha < 0.9999f) {
             for (int k = 0; k < 4; k++) {
                 cc[k] = cc_prev->clear_col[k] + (cc[k] - cc_prev->clear_col[k]) * cc_alpha;
             }
         }
-        if (cc[0] != 0.0f || cc[1] != 0.0f || cc[2] != 0.0f || cc[3] != 1.0f) {
-            r_clear_color(cc[0], cc[1], cc[2], cc[3]);
-        }
-        uint64_t t_3d0 = perf_now_ticks();
-        g_perf_cur.gl_begin_us = perf_ticks_to_us(t_3d0 - t_begin);
+    }
+
+    uint64_t t_begin = perf_now_ticks();
+    r_begin_frame_clear(gfx_current_dimensions.width, gfx_current_dimensions.height,
+                        cc[0], cc[1], cc[2], cc[3]);
+    uint64_t t_3d0 = perf_now_ticks();
+    g_perf_cur.gl_begin_us = perf_ticks_to_us(t_3d0 - t_begin);
+
+    if (s_has_curr_frame) {
         rq_execute_frame(exec_curr, exec_prev, sub_alpha, full_prev, alpha);
+        r_flush_batch();
+        uint64_t t_res0 = perf_now_ticks();
+        g_perf_cur.rq_3d_us = perf_ticks_to_us(t_res0 - t_3d0);
+        /* Resolve MSAA after 3D so 2D HUD/text draws directly at 1x on the backbuffer */
+        r_resolve_msaa();
         uint64_t t_2d0 = perf_now_ticks();
-        g_perf_cur.rq_3d_us = perf_ticks_to_us(t_2d0 - t_3d0);
+        g_perf_cur.gl_end_blit_us = perf_ticks_to_us(t_2d0 - t_res0);
         rq_execute_2d_frame(exec_curr, exec_prev, sub_alpha, full_prev, alpha);
+        r_flush_batch();
         g_perf_cur.rq_2d_us = perf_ticks_to_us(perf_now_ticks() - t_2d0);
-    } else {
-        g_perf_cur.gl_begin_us = perf_ticks_to_us(perf_now_ticks() - t_begin);
     }
 
     uint64_t t_end0 = perf_now_ticks();
     r_end_frame();
     uint64_t t_swap0 = perf_now_ticks();
-    g_perf_cur.gl_end_blit_us = perf_ticks_to_us(t_swap0 - t_end0);
+    g_perf_cur.gl_end_blit_us += perf_ticks_to_us(t_swap0 - t_end0);
     gfx_wapi->swap_buffers_begin();
     g_perf_cur.gl_swap_us = perf_ticks_to_us(perf_now_ticks() - t_swap0);
 }

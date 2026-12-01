@@ -77,6 +77,40 @@
 GL33_PROC_LIST(GL33_DEFINE)
 #undef GL33_DEFINE
 
+/* Optional GL 3.2+ / 4.3+ / 4.4+ entry points for zero-stall streaming & FBO invalidation */
+static PFNGLINVALIDATEFRAMEBUFFERPROC pfn_glInvalidateFramebuffer = NULL;
+static PFNGLBUFFERSTORAGEPROC         pfn_glBufferStorage = NULL;
+static PFNGLMAPBUFFERRANGEPROC        pfn_glMapBufferRange = NULL;
+static PFNGLUNMAPBUFFERPROC           pfn_glUnmapBuffer = NULL;
+static PFNGLFENCESYNCPROC             pfn_glFenceSync = NULL;
+static PFNGLCLIENTWAITSYNCPROC        pfn_glClientWaitSync = NULL;
+static PFNGLDELETESYNCPROC            pfn_glDeleteSync = NULL;
+
+#ifndef GL_MAP_WRITE_BIT
+# define GL_MAP_WRITE_BIT 0x0002
+#endif
+#ifndef GL_MAP_PERSISTENT_BIT
+# define GL_MAP_PERSISTENT_BIT 0x0040
+#endif
+#ifndef GL_MAP_COHERENT_BIT
+# define GL_MAP_COHERENT_BIT 0x0080
+#endif
+#ifndef GL_SYNC_GPU_COMMANDS_COMPLETE
+# define GL_SYNC_GPU_COMMANDS_COMPLETE 0x9117
+#endif
+#ifndef GL_SYNC_FLUSH_COMMANDS_BIT
+# define GL_SYNC_FLUSH_COMMANDS_BIT 0x00000001
+#endif
+#ifndef GL_TIMEOUT_EXPIRED
+# define GL_TIMEOUT_EXPIRED 0x911B
+#endif
+#ifndef GL_ALREADY_SIGNALED
+# define GL_ALREADY_SIGNALED 0x911A
+#endif
+#ifndef GL_BUFFER_STORAGE_FLAGS
+# define GL_BUFFER_STORAGE_FLAGS 0x8220
+#endif
+
 #define glCreateShader            pfn_glCreateShader
 #define glShaderSource            pfn_glShaderSource
 #define glCompileShader           pfn_glCompileShader
@@ -173,6 +207,14 @@ bool gl33_load_functions(void) {
     if (!pfn_##name) return false;
     GL33_PROC_LIST(GL33_LOAD)
 #undef GL33_LOAD
+
+    pfn_glInvalidateFramebuffer = (PFNGLINVALIDATEFRAMEBUFFERPROC)SDL_GL_GetProcAddress("glInvalidateFramebuffer");
+    pfn_glBufferStorage         = (PFNGLBUFFERSTORAGEPROC)SDL_GL_GetProcAddress("glBufferStorage");
+    pfn_glMapBufferRange        = (PFNGLMAPBUFFERRANGEPROC)SDL_GL_GetProcAddress("glMapBufferRange");
+    pfn_glUnmapBuffer           = (PFNGLUNMAPBUFFERPROC)SDL_GL_GetProcAddress("glUnmapBuffer");
+    pfn_glFenceSync             = (PFNGLFENCESYNCPROC)SDL_GL_GetProcAddress("glFenceSync");
+    pfn_glClientWaitSync        = (PFNGLCLIENTWAITSYNCPROC)SDL_GL_GetProcAddress("glClientWaitSync");
+    pfn_glDeleteSync            = (PFNGLDELETESYNCPROC)SDL_GL_GetProcAddress("glDeleteSync");
     return true;
 }
 
@@ -184,6 +226,7 @@ bool gl33_load_functions(void) {
 #define SHADER_HASH_LEN  512
 #define SHADER_HASH_MASK (SHADER_HASH_LEN - 1u)
 #define UBO_RING_SLOTS   4096
+#define GL33_RING_FRAMES 4u
 
 typedef struct {
     uint32_t shader_id;
@@ -200,7 +243,10 @@ static GLuint current_program = 0;
 static GLuint state_ubo = 0;
 static size_t ubo_stride = 0;
 static size_t ubo_cap_bytes = 0;
+static size_t ubo_slice_bytes = 0;
+static size_t ubo_slice_end = 0;
 static size_t ubo_cursor = 0;
+static uint8_t *ubo_mapped = NULL;
 static GL33UniformState last_ubo;
 static bool has_last_ubo = false;
 
@@ -276,6 +322,9 @@ static GL33ShaderEntry *create_shader(uint32_t shader_id) {
     bool use_tex0     = cc_uses_tex(shader_id, 0);
     bool use_tex1     = cc_uses_tex(shader_id, 1);
 
+    bool use_any_tex  = use_tex0 || use_tex1;
+    bool uv_norm_in_vs = (!opt_three_pt && use_tex0 && !use_tex1);
+
     char vs[4096];
     int vlen = 0;
     vlen += snprintf(vs + vlen, sizeof(vs) - vlen,
@@ -297,9 +346,14 @@ static GL33ShaderEntry *create_shader(uint32_t shader_id) {
         "    vec4 u_TexSize;\n"
         "    vec4 u_TexOffset;\n"
         "};\n"
-        "out vec4 v_Color;\n"
-        "out vec2 v_UV;\n"
-        "out float v_Fog;\n"
+        "out vec4 v_Color;\n");
+    if (use_any_tex) {
+        vlen += snprintf(vs + vlen, sizeof(vs) - vlen, "out vec2 v_UV;\n");
+    }
+    if (opt_fog) {
+        vlen += snprintf(vs + vlen, sizeof(vs) - vlen, "out float v_Fog;\n");
+    }
+    vlen += snprintf(vs + vlen, sizeof(vs) - vlen,
         "void main() {\n"
         "    vec4 clip = u_MVP * vec4(a_Pos, 1.0);\n"
         "    gl_Position = clip;\n");
@@ -313,17 +367,28 @@ static GL33ShaderEntry *create_shader(uint32_t shader_id) {
             "        lit += d * u_LightCols[i].rgb;\n"
             "    }\n"
             "    v_Color = vec4(clamp(lit, 0.0, 1.0), a_ColorOrNormal.a);\n");
-        if (opt_texgen) {
-            vlen += snprintf(vs + vlen, sizeof(vs) - vlen,
-                "    v_UV = ((nrm.xy + 1.0) * 0.25) * u_TexScale - u_TexOffset.xy + vec2(0.5);\n");
-        } else {
-            vlen += snprintf(vs + vlen, sizeof(vs) - vlen,
-                "    v_UV = a_UV;\n");
+        if (use_any_tex) {
+            if (opt_texgen) {
+                vlen += snprintf(vs + vlen, sizeof(vs) - vlen,
+                    uv_norm_in_vs
+                        ? "    v_UV = (((nrm.xy + 1.0) * 0.25) * u_TexScale - u_TexOffset.xy + vec2(0.5)) / max(u_TexSize.xy, vec2(1.0));\n"
+                        : "    v_UV = ((nrm.xy + 1.0) * 0.25) * u_TexScale - u_TexOffset.xy + vec2(0.5);\n");
+            } else {
+                vlen += snprintf(vs + vlen, sizeof(vs) - vlen,
+                    uv_norm_in_vs
+                        ? "    v_UV = a_UV / max(u_TexSize.xy, vec2(1.0));\n"
+                        : "    v_UV = a_UV;\n");
+            }
         }
     } else {
         vlen += snprintf(vs + vlen, sizeof(vs) - vlen,
-            "    v_Color = a_ColorOrNormal;\n"
-            "    v_UV = a_UV;\n");
+            "    v_Color = a_ColorOrNormal;\n");
+        if (use_any_tex) {
+            vlen += snprintf(vs + vlen, sizeof(vs) - vlen,
+                uv_norm_in_vs
+                    ? "    v_UV = a_UV / max(u_TexSize.xy, vec2(1.0));\n"
+                    : "    v_UV = a_UV;\n");
+        }
     }
 
     if (opt_fog) {
@@ -331,9 +396,6 @@ static GL33ShaderEntry *create_shader(uint32_t shader_id) {
             "    float w = max(clip.w, 0.0001);\n"
             "    float fz = (clip.z / w) * u_FogParams.x + u_FogParams.y;\n"
             "    v_Fog = clamp(fz / 255.0, 0.0, 1.0);\n");
-    } else {
-        vlen += snprintf(vs + vlen, sizeof(vs) - vlen,
-            "    v_Fog = 0.0;\n");
     }
     snprintf(vs + vlen, sizeof(vs) - vlen, "}\n");
 
@@ -347,9 +409,14 @@ static GL33ShaderEntry *create_shader(uint32_t shader_id) {
     int flen = 0;
     flen += snprintf(fs + flen, sizeof(fs) - flen,
         "#version 330 core\n"
-        "in vec4 v_Color;\n"
-        "in vec2 v_UV;\n"
-        "in float v_Fog;\n"
+        "in vec4 v_Color;\n");
+    if (use_any_tex) {
+        flen += snprintf(fs + flen, sizeof(fs) - flen, "in vec2 v_UV;\n");
+    }
+    if (opt_fog) {
+        flen += snprintf(fs + flen, sizeof(fs) - flen, "in float v_Fog;\n");
+    }
+    flen += snprintf(fs + flen, sizeof(fs) - flen,
         "layout(std140) uniform StateBlock {\n"
         "    mat4 u_MVP;\n"
         "    mat4 u_ModelView;\n"
@@ -368,7 +435,7 @@ static GL33ShaderEntry *create_shader(uint32_t shader_id) {
         "uniform sampler2D u_Tex1;\n"
         "out vec4 FragColor;\n");
 
-    if (opt_three_pt && (use_tex0 || use_tex1)) {
+    if (opt_three_pt && use_any_tex) {
         flen += snprintf(fs + flen, sizeof(fs) - flen,
             "vec4 tex2D3PointFilter(sampler2D tex, vec2 uvTexels, vec2 texSize) {\n"
             "    vec2 ts = max(texSize, vec2(1.0));\n"
@@ -388,7 +455,9 @@ static GL33ShaderEntry *create_shader(uint32_t shader_id) {
         flen += snprintf(fs + flen, sizeof(fs) - flen,
             opt_three_pt
                 ? "    vec4 tex0 = tex2D3PointFilter(u_Tex0, v_UV, u_TexSize.xy);\n"
-                : "    vec4 tex0 = textureLod(u_Tex0, v_UV / max(u_TexSize.xy, vec2(1.0)), 0.0);\n");
+                : (uv_norm_in_vs
+                    ? "    vec4 tex0 = textureLod(u_Tex0, v_UV, 0.0);\n"
+                    : "    vec4 tex0 = textureLod(u_Tex0, v_UV / max(u_TexSize.xy, vec2(1.0)), 0.0);\n"));
     }
     if (use_tex1) {
         flen += snprintf(fs + flen, sizeof(fs) - flen,
@@ -472,25 +541,48 @@ static GL33ShaderEntry *create_shader(uint32_t shader_id) {
     return entry;
 }
 
-void gl33_shaders_init(void) {
+void gl33_shaders_init_ex(bool use_persistent) {
     if (state_ubo) return;
     GLint align = 256;
     glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &align);
     if (align < 1) align = 1;
     ubo_stride = ((sizeof(GL33UniformState) + (size_t)align - 1) / (size_t)align) * (size_t)align;
-    ubo_cap_bytes = UBO_RING_SLOTS * ubo_stride;
+    ubo_slice_bytes = UBO_RING_SLOTS * ubo_stride;
     ubo_cursor = 0;
+    ubo_mapped = NULL;
     has_last_ubo = false;
 
     glGenBuffers(1, &state_ubo);
     glBindBuffer(GL_UNIFORM_BUFFER, state_ubo);
-    glBufferData(GL_UNIFORM_BUFFER, (GLsizeiptr)ubo_cap_bytes, NULL, GL_STREAM_DRAW);
+    if (use_persistent && pfn_glBufferStorage && pfn_glMapBufferRange) {
+        ubo_cap_bytes = ubo_slice_bytes * GL33_RING_FRAMES;
+        GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+        pfn_glBufferStorage(GL_UNIFORM_BUFFER, (GLsizeiptr)ubo_cap_bytes, NULL, flags);
+        ubo_mapped = (uint8_t *)pfn_glMapBufferRange(GL_UNIFORM_BUFFER, 0, (GLsizeiptr)ubo_cap_bytes, flags);
+        ubo_slice_end = ubo_slice_bytes;
+    }
+    if (!ubo_mapped) {
+        ubo_cap_bytes = ubo_slice_bytes;
+        ubo_slice_end = ubo_cap_bytes;
+        glBufferData(GL_UNIFORM_BUFFER, (GLsizeiptr)ubo_cap_bytes, NULL, GL_STREAM_DRAW);
+    }
     glBindBufferRange(GL_UNIFORM_BUFFER, 0, state_ubo, 0, (GLsizeiptr)sizeof(GL33UniformState));
 
     memset(shader_hash, 0xFF, sizeof(shader_hash));
     last_shader = NULL;
     current_program = 0;
     shader_pool_count = 0;
+}
+
+void gl33_shaders_init(void) {
+    gl33_shaders_init_ex(false);
+}
+
+static void gl33_shaders_begin_slice(uint32_t ring_idx) {
+    if (ubo_mapped) {
+        ubo_cursor = (size_t)ring_idx * ubo_slice_bytes;
+        ubo_slice_end = ubo_cursor + ubo_slice_bytes;
+    }
 }
 
 void gl33_shaders_shutdown(void) {
@@ -501,6 +593,11 @@ void gl33_shaders_shutdown(void) {
     memset(shader_hash, 0xFF, sizeof(shader_hash));
     last_shader = NULL;
     if (state_ubo) {
+        if (ubo_mapped && pfn_glUnmapBuffer) {
+            glBindBuffer(GL_UNIFORM_BUFFER, state_ubo);
+            pfn_glUnmapBuffer(GL_UNIFORM_BUFFER);
+            ubo_mapped = NULL;
+        }
         glDeleteBuffers(1, &state_ubo);
         state_ubo = 0;
     }
@@ -538,15 +635,26 @@ void gl33_shaders_use(uint32_t shader_id, const GL33UniformState *state, bool li
     }
 
     if (!has_last_ubo || memcmp(&last_ubo, state, sizeof(GL33UniformState)) != 0) {
-        if (ubo_cursor + ubo_stride > ubo_cap_bytes) {
-            glBufferData(GL_UNIFORM_BUFFER, (GLsizeiptr)ubo_cap_bytes, NULL, GL_STREAM_DRAW);
-            ubo_cursor = 0;
-            g_perf_cur.ubo_orphans++;
+        if (ubo_mapped) {
+            if (ubo_cursor + ubo_stride > ubo_slice_end) {
+                ubo_cursor = ubo_slice_end - ubo_slice_bytes;
+                g_perf_cur.ubo_orphans++;
+            }
+            memcpy(ubo_mapped + ubo_cursor, state, sizeof(GL33UniformState));
+            glBindBufferRange(GL_UNIFORM_BUFFER, 0, state_ubo, (GLintptr)ubo_cursor, (GLsizeiptr)sizeof(GL33UniformState));
+            g_perf_cur.ubo_uploads++;
+            ubo_cursor += ubo_stride;
+        } else {
+            if (ubo_cursor + ubo_stride > ubo_cap_bytes) {
+                glBufferData(GL_UNIFORM_BUFFER, (GLsizeiptr)ubo_cap_bytes, NULL, GL_STREAM_DRAW);
+                ubo_cursor = 0;
+                g_perf_cur.ubo_orphans++;
+            }
+            glBufferSubData(GL_UNIFORM_BUFFER, (GLintptr)ubo_cursor, (GLsizeiptr)sizeof(GL33UniformState), state);
+            glBindBufferRange(GL_UNIFORM_BUFFER, 0, state_ubo, (GLintptr)ubo_cursor, (GLsizeiptr)sizeof(GL33UniformState));
+            g_perf_cur.ubo_uploads++;
+            ubo_cursor += ubo_stride;
         }
-        glBufferSubData(GL_UNIFORM_BUFFER, (GLintptr)ubo_cursor, (GLsizeiptr)sizeof(GL33UniformState), state);
-        glBindBufferRange(GL_UNIFORM_BUFFER, 0, state_ubo, (GLintptr)ubo_cursor, (GLsizeiptr)sizeof(GL33UniformState));
-        g_perf_cur.ubo_uploads++;
-        ubo_cursor += ubo_stride;
         last_ubo = *state;
         has_last_ubo = true;
     }
@@ -570,6 +678,7 @@ struct GPUTexture {
     bool is_hd;
     GLenum cur_gl_min_filter;
     GLenum cur_gl_mag_filter;
+    uint32_t applied_filter_gen;
     uint32_t ref_count;
     const void *key_data;
     const void *key_pal;
@@ -627,6 +736,9 @@ static struct {
     float proj[4][4];
     float vp[4][4];
     RenderLights lights;
+    float lights_dirs_4[GL33_MAX_LIGHTS][4];
+    float lights_cols_4[GL33_MAX_LIGHTS][4];
+    float lights_amb_4[4];
     bool has_inherited_cc;
     uint32_t inherited_cc_w0;
     uint32_t inherited_cc_w1;
@@ -636,6 +748,7 @@ static struct {
     uint8_t inherited_light_cols[2][3];
     uint8_t inherited_ambient_col[3];
     uint32_t filter_mode;
+    uint32_t filter_gen;
     uint32_t msaa_requested;
     int msaa_samples;
     int max_samples;
@@ -644,6 +757,7 @@ static struct {
     GLuint msaa_depth_rbo;
     uint32_t msaa_width;
     uint32_t msaa_height;
+    bool msaa_active_this_frame;
     GLint target_fbo;
     GLuint bound_fbo;
     bool multisample_on;
@@ -658,13 +772,42 @@ static struct {
     uint32_t cur_cull_mode;
     bool cur_scissor_on;
     int cur_scissor_rect[4];
+    uint32_t cur_viewport_w;
+    uint32_t cur_viewport_h;
+    bool has_clear_col;
+    float cur_clear_col[4];
     bool has_anisotropy;
     float max_anisotropy;
+    bool use_persistent_buffers;
+    GLsync ring_fences[GL33_RING_FRAMES];
+    uint32_t ring_idx;
     GLuint dyn_vao;
     GLuint dyn_vbo;
+    uint8_t *dyn_vbo_mapped;
     size_t dyn_vbo_cap_bytes;
+    size_t dyn_vbo_slice_bytes;
+    size_t dyn_vbo_slice_end;
     size_t dyn_vbo_cursor;
 } r_state;
+
+#define GL33_BATCH_MAX_VERTS 8192u
+#define GL33_DYN_VERTS_PER_SLICE 65536u
+
+static struct {
+    RenderVertex verts[GL33_BATCH_MAX_VERTS];
+    uint32_t count;
+    uint32_t shader_id;
+    GPUTexture *tex;
+    GL33UniformState ubo;
+    bool linear;
+    bool z_test;
+    bool z_upd;
+    bool z_decal;
+    bool use_alpha;
+    uint32_t cull_mode;
+    bool is_2d;
+    bool is_quad2d;
+} s_dyn_batch;
 
 static void r_mat4_identity(float m[4][4]) {
     memset(m, 0, 16 * sizeof(float));
@@ -757,14 +900,8 @@ static uint32_t material_to_shader_id(const StaticMaterial *m, bool is_2d) {
     return id;
 }
 
-static void apply_material_gl_state(const StaticMaterial *m, bool is_2d) {
-    bool z_test  = !is_2d && (m->geometry_mode & G_ZBUFFER) != 0;
-    bool z_upd   = !is_2d && (m->other_mode_l & Z_UPD) != 0;
-    bool z_decal = (m->other_mode_l & ZMODE_DEC) == ZMODE_DEC;
-    bool use_alpha = (m->other_mode_l & (G_BL_A_MEM << 18)) == 0 &&
-                     ((m->other_mode_l & FORCE_BL) != 0 || !(m->other_mode_l & ALPHA_CVG_SEL));
-    uint32_t cull_mode = is_2d ? 0u : (m->geometry_mode & G_CULL_BOTH);
-
+static void apply_gl_state_flags(bool z_test, bool z_upd, bool z_decal,
+                                 bool use_alpha, uint32_t cull_mode) {
     if (!r_state.state_valid) {
         if (z_test) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
         glDepthMask(z_upd ? GL_TRUE : GL_FALSE);
@@ -820,6 +957,16 @@ static void apply_material_gl_state(const StaticMaterial *m, bool is_2d) {
     }
 }
 
+static void apply_material_gl_state(const StaticMaterial *m, bool is_2d) {
+    bool z_test  = !is_2d && (m->geometry_mode & G_ZBUFFER) != 0;
+    bool z_upd   = !is_2d && (m->other_mode_l & Z_UPD) != 0;
+    bool z_decal = (m->other_mode_l & ZMODE_DEC) == ZMODE_DEC;
+    bool use_alpha = (m->other_mode_l & (G_BL_A_MEM << 18)) == 0 &&
+                     ((m->other_mode_l & FORCE_BL) != 0 || !(m->other_mode_l & ALPHA_CVG_SEL));
+    uint32_t cull_mode = is_2d ? 0u : (m->geometry_mode & G_CULL_BOTH);
+    apply_gl_state_flags(z_test, z_upd, z_decal, use_alpha, cull_mode);
+}
+
 static void precompute_mat_lights(const StaticMaterial *m, bool *out_has,
                                   float out_dirs[GL33_MAX_LIGHTS][4],
                                   float out_cols[GL33_MAX_LIGHTS][4],
@@ -864,14 +1011,9 @@ static void fill_uniform_state_mats(GL33UniformState *ubo, const StaticMaterial 
     precompute_mat_lights(m, &has_mat_lights, ubo->light_dirs, ubo->light_cols, ubo->ambient_col);
 
     if (!has_mat_lights) {
-        for (int i = 0; i < 2; i++) {
-            memcpy(ubo->light_dirs[i], r_state.lights.dirs[i], 3 * sizeof(float));
-            ubo->light_dirs[i][3] = 0.0f;
-            memcpy(ubo->light_cols[i], r_state.lights.cols[i], 3 * sizeof(float));
-            ubo->light_cols[i][3] = 1.0f;
-        }
-        memcpy(ubo->ambient_col, r_state.lights.ambient, 3 * sizeof(float));
-        ubo->ambient_col[3] = 1.0f;
+        memcpy(ubo->light_dirs, r_state.lights_dirs_4, sizeof(ubo->light_dirs));
+        memcpy(ubo->light_cols, r_state.lights_cols_4, sizeof(ubo->light_cols));
+        memcpy(ubo->ambient_col, r_state.lights_amb_4, sizeof(ubo->ambient_col));
     }
 
     for (int i = 0; i < 4; i++) {
@@ -979,27 +1121,53 @@ void r_init(uint32_t width, uint32_t height) {
     }
 
     memset(&r_state, 0, sizeof(r_state));
+    memset(&s_dyn_batch, 0, sizeof(s_dyn_batch));
     r_state.width = width;
     r_state.height = height ? height : 1;
     r_state.filter_mode = 2; // Original N64 3-point filtering by default
+    r_state.filter_gen = 1;
     r_state.msaa_requested = 4;
+    r_state.lights_cols_4[0][3] = 1.0f;
+    r_state.lights_cols_4[1][3] = 1.0f;
+    r_state.lights_amb_4[3] = 1.0f;
     glGetIntegerv(GL_MAX_SAMPLES, &r_state.max_samples);
     if (SDL_GL_ExtensionSupported("GL_EXT_texture_filter_anisotropic")) {
         r_state.has_anisotropy = true;
         glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &r_state.max_anisotropy);
         if (r_state.max_anisotropy > 8.0f) r_state.max_anisotropy = 8.0f;
     }
+    if (pfn_glBufferStorage && pfn_glMapBufferRange && pfn_glUnmapBuffer &&
+        pfn_glFenceSync && pfn_glClientWaitSync && pfn_glDeleteSync &&
+        (major > 4 || (major == 4 && minor >= 4) || SDL_GL_ExtensionSupported("GL_ARB_buffer_storage"))) {
+        r_state.use_persistent_buffers = true;
+    }
     r_mat4_identity(r_state.view);
     r_mat4_identity(r_state.proj);
     r_mat4_identity(r_state.vp);
 
-    r_state.dyn_vbo_cap_bytes = (size_t)GL33_INIT_VBO_VERTS * sizeof(RenderVertex);
-    r_state.dyn_vbo_cursor = 0;
     glGenVertexArrays(1, &r_state.dyn_vao);
     glBindVertexArray(r_state.dyn_vao);
     glGenBuffers(1, &r_state.dyn_vbo);
     glBindBuffer(GL_ARRAY_BUFFER, r_state.dyn_vbo);
-    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)r_state.dyn_vbo_cap_bytes, NULL, GL_STREAM_DRAW);
+    r_state.dyn_vbo_mapped = NULL;
+    if (r_state.use_persistent_buffers) {
+        r_state.dyn_vbo_slice_bytes = (size_t)GL33_DYN_VERTS_PER_SLICE * sizeof(RenderVertex);
+        r_state.dyn_vbo_cap_bytes = r_state.dyn_vbo_slice_bytes * GL33_RING_FRAMES;
+        GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+        pfn_glBufferStorage(GL_ARRAY_BUFFER, (GLsizeiptr)r_state.dyn_vbo_cap_bytes, NULL, flags);
+        r_state.dyn_vbo_mapped = (uint8_t *)pfn_glMapBufferRange(GL_ARRAY_BUFFER, 0,
+                                                                 (GLsizeiptr)r_state.dyn_vbo_cap_bytes, flags);
+        r_state.dyn_vbo_cursor = 0;
+        r_state.dyn_vbo_slice_end = r_state.dyn_vbo_slice_bytes;
+    }
+    if (!r_state.dyn_vbo_mapped) {
+        r_state.use_persistent_buffers = false;
+        r_state.dyn_vbo_cap_bytes = (size_t)GL33_INIT_VBO_VERTS * sizeof(RenderVertex);
+        r_state.dyn_vbo_slice_bytes = r_state.dyn_vbo_cap_bytes;
+        r_state.dyn_vbo_slice_end = r_state.dyn_vbo_cap_bytes;
+        r_state.dyn_vbo_cursor = 0;
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)r_state.dyn_vbo_cap_bytes, NULL, GL_STREAM_DRAW);
+    }
 
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(RenderVertex), (void *)offsetof(RenderVertex, pos));
@@ -1015,9 +1183,15 @@ void r_init(uint32_t width, uint32_t height) {
     glActiveTexture(GL_TEXTURE0);
     r_state.state_valid = false;
 
-    gl33_shaders_init();
-    perf_profiler_set_gl_info((const char *)glGetString(GL_RENDERER),
-                              (const char *)glGetString(GL_VERSION));
+    gl33_shaders_init_ex(r_state.use_persistent_buffers);
+    {
+        char ver_buf[128];
+        const char *ver = (const char *)glGetString(GL_VERSION);
+        snprintf(ver_buf, sizeof(ver_buf), "%s [persist=%d invfb=%d]",
+                 ver ? ver : "?", r_state.use_persistent_buffers ? 1 : 0,
+                 pfn_glInvalidateFramebuffer ? 1 : 0);
+        perf_profiler_set_gl_info((const char *)glGetString(GL_RENDERER), ver_buf);
+    }
 }
 
 static void tex_cache_clear_all(void) {
@@ -1045,25 +1219,50 @@ void r_shutdown(void) {
 #ifdef EXTERNAL_DATA
     bg_precache_shutdown();
 #endif
+    s_dyn_batch.count = 0;
+    for (uint32_t i = 0; i < GL33_RING_FRAMES; i++) {
+        if (r_state.ring_fences[i] && pfn_glDeleteSync) {
+            pfn_glDeleteSync(r_state.ring_fences[i]);
+            r_state.ring_fences[i] = NULL;
+        }
+    }
     tex_cache_clear_all();
     destroy_msaa_fbo();
     gl33_shaders_shutdown();
-    if (r_state.dyn_vbo) { glDeleteBuffers(1, &r_state.dyn_vbo); r_state.dyn_vbo = 0; }
+    if (r_state.dyn_vbo) {
+        if (r_state.dyn_vbo_mapped && pfn_glUnmapBuffer) {
+            glBindBuffer(GL_ARRAY_BUFFER, r_state.dyn_vbo);
+            pfn_glUnmapBuffer(GL_ARRAY_BUFFER);
+            r_state.dyn_vbo_mapped = NULL;
+        }
+        glDeleteBuffers(1, &r_state.dyn_vbo);
+        r_state.dyn_vbo = 0;
+    }
     if (r_state.dyn_vao) { glDeleteVertexArrays(1, &r_state.dyn_vao); r_state.dyn_vao = 0; }
 }
 
-void r_begin_frame(uint32_t width, uint32_t height) {
+void r_begin_frame_clear(uint32_t width, uint32_t height, float r, float g, float b, float a) {
+    s_dyn_batch.count = 0;
     r_state.width = width;
     r_state.height = height ? height : 1;
     r_state.has_inherited_cc = false;
     r_state.has_inherited_lights = false;
-    r_state.state_valid = false;
-    if (r_state.msaa_requested > 1) {
-        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &r_state.target_fbo);
-        r_state.bound_fbo = (GLuint)r_state.target_fbo;
-    } else {
-        r_state.target_fbo = 0;
+    r_state.target_fbo = 0;
+
+    if (r_state.use_persistent_buffers) {
+        GLsync fence = r_state.ring_fences[r_state.ring_idx];
+        if (fence) {
+            if (pfn_glClientWaitSync(fence, 0, 0) == GL_TIMEOUT_EXPIRED) {
+                pfn_glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ULL);
+            }
+            pfn_glDeleteSync(fence);
+            r_state.ring_fences[r_state.ring_idx] = NULL;
+        }
+        gl33_shaders_begin_slice(r_state.ring_idx);
+        r_state.dyn_vbo_cursor = (size_t)r_state.ring_idx * r_state.dyn_vbo_slice_bytes;
+        r_state.dyn_vbo_slice_end = r_state.dyn_vbo_cursor + r_state.dyn_vbo_slice_bytes;
     }
+
     if (ensure_msaa_fbo(r_state.width, r_state.height)) {
         if (r_state.bound_fbo != r_state.msaa_fbo) {
             glBindFramebuffer(GL_FRAMEBUFFER, r_state.msaa_fbo);
@@ -1073,49 +1272,103 @@ void r_begin_frame(uint32_t width, uint32_t height) {
             glEnable(GL_MULTISAMPLE);
             r_state.multisample_on = true;
         }
+        r_state.msaa_active_this_frame = true;
     } else {
-        if (r_state.bound_fbo != (GLuint)r_state.target_fbo) {
-            glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)r_state.target_fbo);
-            r_state.bound_fbo = (GLuint)r_state.target_fbo;
+        if (r_state.bound_fbo != 0) {
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            r_state.bound_fbo = 0;
         }
         if (r_state.multisample_on) {
             glDisable(GL_MULTISAMPLE);
             r_state.multisample_on = false;
         }
+        r_state.msaa_active_this_frame = false;
     }
-    glViewport(0, 0, (GLsizei)r_state.width, (GLsizei)r_state.height);
-    glDisable(GL_SCISSOR_TEST);
-    r_state.cur_scissor_on = false;
-    r_state.cur_scissor_rect[0] = r_state.cur_scissor_rect[1] = -1;
-    r_state.cur_scissor_rect[2] = r_state.cur_scissor_rect[3] = -1;
-    glDepthMask(GL_TRUE);
-    r_state.cur_depth_mask = true;
-    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+
+    if (r_state.cur_viewport_w != r_state.width || r_state.cur_viewport_h != r_state.height) {
+        glViewport(0, 0, (GLsizei)r_state.width, (GLsizei)r_state.height);
+        r_state.cur_viewport_w = r_state.width;
+        r_state.cur_viewport_h = r_state.height;
+    }
+    if (r_state.cur_scissor_on) {
+        glDisable(GL_SCISSOR_TEST);
+        r_state.cur_scissor_on = false;
+    }
+    if (!r_state.state_valid || !r_state.cur_depth_mask) {
+        glDepthMask(GL_TRUE);
+        r_state.cur_depth_mask = true;
+    }
+    if (!r_state.has_clear_col ||
+        r_state.cur_clear_col[0] != r || r_state.cur_clear_col[1] != g ||
+        r_state.cur_clear_col[2] != b || r_state.cur_clear_col[3] != a) {
+        glClearColor(r, g, b, a);
+        r_state.cur_clear_col[0] = r;
+        r_state.cur_clear_col[1] = g;
+        r_state.cur_clear_col[2] = b;
+        r_state.cur_clear_col[3] = a;
+        r_state.has_clear_col = true;
+    }
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 }
 
+void r_begin_frame(uint32_t width, uint32_t height) {
+    r_begin_frame_clear(width, height, 0.0f, 0.0f, 0.0f, 1.0f);
+}
+
 void r_clear_color(float r, float g, float b, float a) {
-    glClearColor(r, g, b, a);
+    r_flush_batch();
+    if (!r_state.has_clear_col ||
+        r_state.cur_clear_col[0] != r || r_state.cur_clear_col[1] != g ||
+        r_state.cur_clear_col[2] != b || r_state.cur_clear_col[3] != a) {
+        glClearColor(r, g, b, a);
+        r_state.cur_clear_col[0] = r;
+        r_state.cur_clear_col[1] = g;
+        r_state.cur_clear_col[2] = b;
+        r_state.cur_clear_col[3] = a;
+        r_state.has_clear_col = true;
+    }
     glClear(GL_COLOR_BUFFER_BIT);
 }
 
+void r_resolve_msaa(void) {
+    r_flush_batch();
+    if (!r_state.msaa_active_this_frame || !r_state.msaa_fbo || r_state.msaa_samples <= 1) {
+        return;
+    }
+    r_state.msaa_active_this_frame = false;
+    if (r_state.cur_scissor_on) {
+        glDisable(GL_SCISSOR_TEST);
+        r_state.cur_scissor_on = false;
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, r_state.msaa_fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glBlitFramebuffer(0, 0, (GLsizei)r_state.width, (GLsizei)r_state.height,
+                      0, 0, (GLsizei)r_state.width, (GLsizei)r_state.height,
+                      GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    if (pfn_glInvalidateFramebuffer) {
+        static const GLenum k_attachments[2] = { GL_COLOR_ATTACHMENT0, GL_DEPTH_ATTACHMENT };
+        pfn_glInvalidateFramebuffer(GL_READ_FRAMEBUFFER, 2, k_attachments);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    r_state.bound_fbo = 0;
+    if (r_state.multisample_on) {
+        glDisable(GL_MULTISAMPLE);
+        r_state.multisample_on = false;
+    }
+}
+
 void r_end_frame(void) {
-    if (r_state.msaa_fbo && r_state.msaa_samples > 1) {
-        if (r_state.cur_scissor_on) {
-            glDisable(GL_SCISSOR_TEST);
-            r_state.cur_scissor_on = false;
-        }
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, r_state.msaa_fbo);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)r_state.target_fbo);
-        glBlitFramebuffer(0, 0, (GLsizei)r_state.width, (GLsizei)r_state.height,
-                          0, 0, (GLsizei)r_state.width, (GLsizei)r_state.height,
-                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
-        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)r_state.target_fbo);
-        r_state.bound_fbo = (GLuint)r_state.target_fbo;
+    r_flush_batch();
+    if (r_state.msaa_active_this_frame) {
+        r_resolve_msaa();
     }
 #ifdef EXTERNAL_DATA
     bg_precache_pump_uploads();
 #endif
+    if (r_state.use_persistent_buffers) {
+        r_state.ring_fences[r_state.ring_idx] = pfn_glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        r_state.ring_idx = (r_state.ring_idx + 1u) & (GL33_RING_FRAMES - 1u);
+    }
 }
 
 void r_set_camera(const float view[4][4], const float proj[4][4]) {
@@ -1125,7 +1378,22 @@ void r_set_camera(const float view[4][4], const float proj[4][4]) {
 }
 
 void r_set_lights(const RenderLights *lights) {
-    if (lights) r_state.lights = *lights;
+    if (!lights) return;
+    r_state.lights = *lights;
+    for (int i = 0; i < 2; i++) {
+        r_state.lights_dirs_4[i][0] = lights->dirs[i][0];
+        r_state.lights_dirs_4[i][1] = lights->dirs[i][1];
+        r_state.lights_dirs_4[i][2] = lights->dirs[i][2];
+        r_state.lights_dirs_4[i][3] = 0.0f;
+        r_state.lights_cols_4[i][0] = lights->cols[i][0];
+        r_state.lights_cols_4[i][1] = lights->cols[i][1];
+        r_state.lights_cols_4[i][2] = lights->cols[i][2];
+        r_state.lights_cols_4[i][3] = 1.0f;
+    }
+    r_state.lights_amb_4[0] = lights->ambient[0];
+    r_state.lights_amb_4[1] = lights->ambient[1];
+    r_state.lights_amb_4[2] = lights->ambient[2];
+    r_state.lights_amb_4[3] = 1.0f;
 }
 
 void r_set_scissor(int x, int y, int w, int h) {
@@ -1133,12 +1401,16 @@ void r_set_scissor(int x, int y, int w, int h) {
     int sy = (int)r_state.height - (y + h);
     int sw = w > 0 ? w : 0;
     int sh = h > 0 ? h : 0;
-    if (!r_state.cur_scissor_on) {
+    bool need_enable = !r_state.cur_scissor_on;
+    bool need_rect = (r_state.cur_scissor_rect[0] != sx || r_state.cur_scissor_rect[1] != sy ||
+                      r_state.cur_scissor_rect[2] != sw || r_state.cur_scissor_rect[3] != sh);
+    if (!need_enable && !need_rect) return;
+    r_flush_batch();
+    if (need_enable) {
         glEnable(GL_SCISSOR_TEST);
         r_state.cur_scissor_on = true;
     }
-    if (r_state.cur_scissor_rect[0] != sx || r_state.cur_scissor_rect[1] != sy ||
-        r_state.cur_scissor_rect[2] != sw || r_state.cur_scissor_rect[3] != sh) {
+    if (need_rect) {
         glScissor(sx, sy, sw, sh);
         r_state.cur_scissor_rect[0] = sx;
         r_state.cur_scissor_rect[1] = sy;
@@ -1150,6 +1422,7 @@ void r_set_scissor(int x, int y, int w, int h) {
 void r_set_scissor_2d(int x, int y, int w, int h) {
     if (w <= 0 || h <= 0) {
         if (r_state.cur_scissor_on) {
+            r_flush_batch();
             glDisable(GL_SCISSOR_TEST);
             r_state.cur_scissor_on = false;
         }
@@ -1167,7 +1440,11 @@ float r_get_aspect_ratio(void) {
 }
 
 void r_set_filter_mode(uint32_t mode) {
-    r_state.filter_mode = mode;
+    if (r_state.filter_mode != mode) {
+        r_state.filter_mode = mode;
+        r_state.filter_gen++;
+        if (r_state.filter_gen == 0) r_state.filter_gen = 1;
+    }
 }
 
 void r_set_msaa(uint32_t samples) {
@@ -1193,16 +1470,18 @@ static void bind_texture_with_filter(GPUTexture *tex) {
         r_state.bound_tex0 = want_tex;
         g_perf_cur.tex_binds++;
     }
-    if (!tex) return;
-    GLenum want_min = desired_gl_min_filter(tex);
-    GLenum want_mag = desired_gl_mag_filter(tex);
-    if (tex->cur_gl_min_filter != want_min) {
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, want_min);
-        tex->cur_gl_min_filter = want_min;
-    }
-    if (tex->cur_gl_mag_filter != want_mag) {
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, want_mag);
-        tex->cur_gl_mag_filter = want_mag;
+    if (tex && tex->applied_filter_gen != r_state.filter_gen) {
+        GLenum want_min = desired_gl_min_filter(tex);
+        GLenum want_mag = desired_gl_mag_filter(tex);
+        if (tex->cur_gl_min_filter != want_min) {
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, want_min);
+            tex->cur_gl_min_filter = want_min;
+        }
+        if (tex->cur_gl_mag_filter != want_mag) {
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, want_mag);
+            tex->cur_gl_mag_filter = want_mag;
+        }
+        tex->applied_filter_gen = r_state.filter_gen;
     }
 }
 
@@ -1403,6 +1682,9 @@ GPUTexture *r_upload_texture_n64(const void *data, uint8_t fmt, uint8_t siz,
 
 void r_free_texture(GPUTexture *tex) {
     if (!tex) return;
+    if (s_dyn_batch.count > 0 && s_dyn_batch.tex == tex) {
+        r_flush_batch();
+    }
     if (tex->ref_count > 1) {
         tex->ref_count--;
         return;
@@ -2043,6 +2325,9 @@ static void draw_static_mesh_internal(GPUMesh *mesh, const float model[4][4],
                                       bool is_2d_state, bool z_buffer, uint8_t layer,
                                       uint8_t flags, const float env_override[4]) {
     if (!mesh) return;
+    if (s_dyn_batch.count > 0) {
+        r_flush_batch();
+    }
     uint64_t t_mesh0 = perf_now_ticks();
     g_perf_cur.draw_static_meshes++;
     if (r_state.bound_vao != mesh->vao) {
@@ -2053,117 +2338,139 @@ static void draw_static_mesh_internal(GPUMesh *mesh, const float model[4][4],
     static const uint32_t k_default_cc_w0 = (0xF6u << 24) | (0xFu << 20) | (31u << 15) | (7u << 12) | (7u << 9);
     static const uint32_t k_default_cc_w1 = (0xFu << 28) | (4u << 15) | (7u << 12) | (4u << 9);
 
-    float mesh_mvp[4][4], mesh_mv[4][4];
+    GL33UniformState ubo;
     if (!model) {
-        r_mat4_identity(mesh_mvp);
-        r_mat4_identity(mesh_mv);
+        r_mat4_identity(ubo.mvp);
+        r_mat4_identity(ubo.modelview);
     } else {
-        r_mat4_mul(mesh_mvp, model, r_state.vp);
-        r_mat4_mul(mesh_mv, model, r_state.view);
+        r_mat4_mul(ubo.mvp, model, r_state.vp);
+        r_mat4_mul(ubo.modelview, model, r_state.view);
     }
+    ubo.fog_params[0] = 0.0f;
+    ubo.fog_params[1] = 0.0f;
+    ubo.tex_offset[2] = 0.0f;
+    ubo.tex_offset[3] = 0.0f;
+    bool ubo_has_scene_lights = false;
+    bool env_is_translucent = (env_override && env_override[3] < 0.999f);
 
     for (uint32_t s = 0; s < mesh->submesh_count; s++) {
         const GPUSubMesh *sm = &mesh->submeshes[s];
-        StaticMaterial mat = sm->mat;
+        const StaticMaterial *m = &sm->mat;
+        StaticMaterial mat_tmp;
+        bool mat_modified = false;
+
         if (!is_2d_state) {
-            if (mat.state_flags & SM64_MAT_HAS_STATE_FLAGS) {
-                if (mat.state_flags & SM64_MAT_HAS_CC) {
-                    r_state.inherited_cc_w0 = mat.cc_w0;
-                    r_state.inherited_cc_w1 = mat.cc_w1;
-                    r_state.has_inherited_cc = true;
-                } else if (r_state.has_inherited_cc &&
-                           (sm->tex != NULL || !cc_uses_texel(r_state.inherited_cc_w0, r_state.inherited_cc_w1))) {
-                    mat.cc_w0 = r_state.inherited_cc_w0;
-                    mat.cc_w1 = r_state.inherited_cc_w1;
-                } else {
-                    mat.cc_w0 = k_default_cc_w0;
-                    mat.cc_w1 = k_default_cc_w1;
+            bool has_sf = (m->state_flags & SM64_MAT_HAS_STATE_FLAGS) != 0;
+            bool need_default_mode_l = (m->other_mode_l & (Z_UPD | FORCE_BL | ALPHA_CVG_SEL | ZMODE_DEC)) == 0;
+            if (has_sf || need_default_mode_l || !z_buffer || flags != 0 || env_is_translucent) {
+                mat_tmp = sm->mat;
+                m = &mat_tmp;
+                if (has_sf) {
+                    if (mat_tmp.state_flags & SM64_MAT_HAS_CC) {
+                        r_state.inherited_cc_w0 = mat_tmp.cc_w0;
+                        r_state.inherited_cc_w1 = mat_tmp.cc_w1;
+                        r_state.has_inherited_cc = true;
+                    } else if (r_state.has_inherited_cc &&
+                               (sm->tex != NULL || !cc_uses_texel(r_state.inherited_cc_w0, r_state.inherited_cc_w1))) {
+                        mat_tmp.cc_w0 = r_state.inherited_cc_w0;
+                        mat_tmp.cc_w1 = r_state.inherited_cc_w1;
+                        mat_modified = true;
+                    } else {
+                        mat_tmp.cc_w0 = k_default_cc_w0;
+                        mat_tmp.cc_w1 = k_default_cc_w1;
+                        mat_modified = true;
+                    }
+
+                    if (mat_tmp.state_flags & SM64_MAT_HAS_LIGHTS) {
+                        r_state.inherited_num_lights = mat_tmp.num_lights;
+                        memcpy(r_state.inherited_light_dirs, mat_tmp.light_dirs, sizeof(mat_tmp.light_dirs));
+                        memcpy(r_state.inherited_light_cols, mat_tmp.light_cols, sizeof(mat_tmp.light_cols));
+                        memcpy(r_state.inherited_ambient_col, mat_tmp.ambient_col, sizeof(mat_tmp.ambient_col));
+                        r_state.has_inherited_lights = true;
+                    } else if (r_state.has_inherited_lights) {
+                        mat_tmp.num_lights = r_state.inherited_num_lights;
+                        memcpy(mat_tmp.light_dirs, r_state.inherited_light_dirs, sizeof(mat_tmp.light_dirs));
+                        memcpy(mat_tmp.light_cols, r_state.inherited_light_cols, sizeof(mat_tmp.light_cols));
+                        memcpy(mat_tmp.ambient_col, r_state.inherited_ambient_col, sizeof(mat_tmp.ambient_col));
+                    }
                 }
 
-                if (mat.state_flags & SM64_MAT_HAS_LIGHTS) {
-                    r_state.inherited_num_lights = mat.num_lights;
-                    memcpy(r_state.inherited_light_dirs, mat.light_dirs, sizeof(mat.light_dirs));
-                    memcpy(r_state.inherited_light_cols, mat.light_cols, sizeof(mat.light_cols));
-                    memcpy(r_state.inherited_ambient_col, mat.ambient_col, sizeof(mat.ambient_col));
-                    r_state.has_inherited_lights = true;
-                } else if (r_state.has_inherited_lights) {
-                    mat.num_lights = r_state.inherited_num_lights;
-                    memcpy(mat.light_dirs, r_state.inherited_light_dirs, sizeof(mat.light_dirs));
-                    memcpy(mat.light_cols, r_state.inherited_light_cols, sizeof(mat.light_cols));
-                    memcpy(mat.ambient_col, r_state.inherited_ambient_col, sizeof(mat.ambient_col));
+                if (need_default_mode_l) {
+                    if (layer <= 4) {
+                        mat_tmp.other_mode_l |= ALPHA_CVG_SEL;
+                    } else {
+                        mat_tmp.other_mode_l |= FORCE_BL;
+                    }
+                    if (z_buffer) {
+                        if (layer == 0 || layer == 1 || layer == 3 || layer == 4) mat_tmp.other_mode_l |= Z_UPD;
+                        if (layer == 2 || layer == 6) mat_tmp.other_mode_l |= ZMODE_DEC;
+                        if (layer == 4) mat_tmp.other_mode_l |= CVG_X_ALPHA;
+                    }
+                    mat_modified = true;
+                }
+                if (!z_buffer) {
+                    mat_tmp.geometry_mode &= ~G_ZBUFFER;
+                    mat_tmp.other_mode_l &= ~Z_UPD;
+                    mat_modified = true;
+                }
+                if (flags & R_MESH_FLIP_CULL) {
+                    uint32_t cull = mat_tmp.geometry_mode & G_CULL_BOTH;
+                    if (cull == G_CULL_BACK) {
+                        mat_tmp.geometry_mode = (mat_tmp.geometry_mode & ~G_CULL_BOTH) | G_CULL_FRONT;
+                    } else if (cull == G_CULL_FRONT) {
+                        mat_tmp.geometry_mode = (mat_tmp.geometry_mode & ~G_CULL_BOTH) | G_CULL_BACK;
+                    }
+                    mat_modified = true;
+                }
+                if (flags & R_MESH_NO_LIGHTING) {
+                    mat_tmp.geometry_mode &= ~G_LIGHTING;
+                    mat_modified = true;
+                }
+                if (env_is_translucent) {
+                    mat_tmp.other_mode_l |= FORCE_BL;
+                    mat_tmp.other_mode_l &= ~(G_BL_A_MEM << 18);
+                    mat_tmp.other_mode_l &= ~Z_UPD;
+                    mat_modified = true;
                 }
             }
-
-            if ((mat.other_mode_l & (Z_UPD | FORCE_BL | ALPHA_CVG_SEL | ZMODE_DEC)) == 0) {
-                if (layer <= 4) {
-                    mat.other_mode_l |= ALPHA_CVG_SEL;
-                } else {
-                    mat.other_mode_l |= FORCE_BL;
-                }
-                if (z_buffer) {
-                    if (layer == 0 || layer == 1 || layer == 3 || layer == 4) mat.other_mode_l |= Z_UPD;
-                    if (layer == 2 || layer == 6) mat.other_mode_l |= ZMODE_DEC;
-                    if (layer == 4) mat.other_mode_l |= CVG_X_ALPHA;
-                }
-            }
-            if (!z_buffer) {
-                mat.geometry_mode &= ~G_ZBUFFER;
-                mat.other_mode_l &= ~Z_UPD;
-            }
-            if (flags & R_MESH_FLIP_CULL) {
-                uint32_t cull = mat.geometry_mode & G_CULL_BOTH;
-                if (cull == G_CULL_BACK) {
-                    mat.geometry_mode = (mat.geometry_mode & ~G_CULL_BOTH) | G_CULL_FRONT;
-                } else if (cull == G_CULL_FRONT) {
-                    mat.geometry_mode = (mat.geometry_mode & ~G_CULL_BOTH) | G_CULL_BACK;
-                }
-            }
-            if (flags & R_MESH_NO_LIGHTING) {
-                mat.geometry_mode &= ~G_LIGHTING;
-            }
-            if (env_override && env_override[3] < 0.999f) {
-                mat.other_mode_l |= FORCE_BL;
-                mat.other_mode_l &= ~(G_BL_A_MEM << 18);
-                mat.other_mode_l &= ~Z_UPD;
-            }
-        } else if (env_override && env_override[3] < 0.999f) {
-            mat.other_mode_l |= FORCE_BL;
-            mat.other_mode_l &= ~(G_BL_A_MEM << 18);
+        } else if (env_is_translucent) {
+            mat_tmp = sm->mat;
+            m = &mat_tmp;
+            mat_tmp.other_mode_l |= FORCE_BL;
+            mat_tmp.other_mode_l &= ~(G_BL_A_MEM << 18);
+            mat_modified = true;
         }
-        apply_material_gl_state(&mat, is_2d_state);
+
+        apply_material_gl_state(m, is_2d_state);
         bind_texture_with_filter(sm->tex);
-        GL33UniformState ubo;
-        memcpy(ubo.mvp, mesh_mvp, sizeof(ubo.mvp));
-        memcpy(ubo.modelview, mesh_mv, sizeof(ubo.modelview));
-        if (!(mat.state_flags & SM64_MAT_HAS_STATE_FLAGS) || (mat.state_flags & SM64_MAT_HAS_LIGHTS)) {
+
+        if (!(m->state_flags & SM64_MAT_HAS_STATE_FLAGS) || (m->state_flags & SM64_MAT_HAS_LIGHTS)) {
             if (sm->has_mat_lights) {
                 memcpy(ubo.light_dirs, sm->light_dirs, sizeof(ubo.light_dirs));
                 memcpy(ubo.light_cols, sm->light_cols, sizeof(ubo.light_cols));
                 memcpy(ubo.ambient_col, sm->ambient_col, sizeof(ubo.ambient_col));
-            } else {
-                for (int i = 0; i < 2; i++) {
-                    memcpy(ubo.light_dirs[i], r_state.lights.dirs[i], 3 * sizeof(float));
-                    ubo.light_dirs[i][3] = 0.0f;
-                    memcpy(ubo.light_cols[i], r_state.lights.cols[i], 3 * sizeof(float));
-                    ubo.light_cols[i][3] = 1.0f;
-                }
-                memcpy(ubo.ambient_col, r_state.lights.ambient, 3 * sizeof(float));
-                ubo.ambient_col[3] = 1.0f;
+                ubo_has_scene_lights = false;
+            } else if (!ubo_has_scene_lights) {
+                memcpy(ubo.light_dirs, r_state.lights_dirs_4, sizeof(ubo.light_dirs));
+                memcpy(ubo.light_cols, r_state.lights_cols_4, sizeof(ubo.light_cols));
+                memcpy(ubo.ambient_col, r_state.lights_amb_4, sizeof(ubo.ambient_col));
+                ubo_has_scene_lights = true;
             }
         } else {
             bool has_l = false;
-            precompute_mat_lights(&mat, &has_l, ubo.light_dirs, ubo.light_cols, ubo.ambient_col);
+            precompute_mat_lights(m, &has_l, ubo.light_dirs, ubo.light_cols, ubo.ambient_col);
             if (!has_l) {
-                for (int i = 0; i < 2; i++) {
-                    memcpy(ubo.light_dirs[i], r_state.lights.dirs[i], 3 * sizeof(float));
-                    ubo.light_dirs[i][3] = 0.0f;
-                    memcpy(ubo.light_cols[i], r_state.lights.cols[i], 3 * sizeof(float));
-                    ubo.light_cols[i][3] = 1.0f;
+                if (!ubo_has_scene_lights) {
+                    memcpy(ubo.light_dirs, r_state.lights_dirs_4, sizeof(ubo.light_dirs));
+                    memcpy(ubo.light_cols, r_state.lights_cols_4, sizeof(ubo.light_cols));
+                    memcpy(ubo.ambient_col, r_state.lights_amb_4, sizeof(ubo.ambient_col));
+                    ubo_has_scene_lights = true;
                 }
-                memcpy(ubo.ambient_col, r_state.lights.ambient, 3 * sizeof(float));
-                ubo.ambient_col[3] = 1.0f;
+            } else {
+                ubo_has_scene_lights = false;
             }
         }
+
         if (env_override) {
             memcpy(ubo.env_col, env_override, sizeof(ubo.env_col));
         } else {
@@ -2171,21 +2478,20 @@ static void draw_static_mesh_internal(GPUMesh *mesh, const float model[4][4],
         }
         memcpy(ubo.prim_col, sm->prim_col, sizeof(ubo.prim_col));
         memcpy(ubo.fog_col, sm->fog_col, sizeof(ubo.fog_col));
-        ubo.fog_params[0] = 0.0f;
-        ubo.fog_params[1] = 0.0f;
         memcpy(ubo.tex_scale, sm->tex_scale, sizeof(ubo.tex_scale));
         memcpy(ubo.tex_size, sm->tex_size, sizeof(ubo.tex_size));
-        ubo.tex_offset[0] = mat.tex_ofs_s;
-        ubo.tex_offset[1] = mat.tex_ofs_t;
-        ubo.tex_offset[2] = 0.0f;
-        ubo.tex_offset[3] = 0.0f;
-        uint32_t sid = (!is_2d_state &&
-                        mat.cc_w0 == sm->mat.cc_w0 &&
-                        mat.cc_w1 == sm->mat.cc_w1 &&
-                        mat.geometry_mode == sm->mat.geometry_mode &&
-                        mat.other_mode_l == sm->mat.other_mode_l)
+        ubo.tex_offset[0] = m->tex_ofs_s;
+        ubo.tex_offset[1] = m->tex_ofs_t;
+
+        uint32_t sid = (!is_2d_state && !mat_modified)
                        ? sm->shader_id
-                       : material_to_shader_id(&mat, is_2d_state);
+                       : ((!is_2d_state &&
+                           m->cc_w0 == sm->mat.cc_w0 &&
+                           m->cc_w1 == sm->mat.cc_w1 &&
+                           m->geometry_mode == sm->mat.geometry_mode &&
+                           m->other_mode_l == sm->mat.other_mode_l)
+                          ? sm->shader_id
+                          : material_to_shader_id(m, is_2d_state));
         sid = apply_filter_shader_opt(sid, sm->tex);
         bool linear = sm->tex ? sm->tex->linear_filter : true;
         gl33_shaders_use(sid, &ubo, linear);
@@ -2222,6 +2528,18 @@ static void draw_dyn_vertices(const RenderVertex *verts, size_t vert_count) {
         r_state.bound_vao = r_state.dyn_vao;
         g_perf_cur.vao_binds++;
     }
+    if (r_state.dyn_vbo_mapped) {
+        if (r_state.dyn_vbo_cursor + need_bytes > r_state.dyn_vbo_slice_end) {
+            r_state.dyn_vbo_cursor = r_state.dyn_vbo_slice_end - r_state.dyn_vbo_slice_bytes;
+            g_perf_cur.vbo_orphans++;
+        }
+        memcpy(r_state.dyn_vbo_mapped + r_state.dyn_vbo_cursor, verts, need_bytes);
+        g_perf_cur.vbo_uploads++;
+        GLint first_vert = (GLint)(r_state.dyn_vbo_cursor / sizeof(RenderVertex));
+        glDrawArrays(GL_TRIANGLES, first_vert, (GLsizei)vert_count);
+        r_state.dyn_vbo_cursor += need_bytes;
+        return;
+    }
     if (r_state.bound_array_buf != r_state.dyn_vbo) {
         glBindBuffer(GL_ARRAY_BUFFER, r_state.dyn_vbo);
         r_state.bound_array_buf = r_state.dyn_vbo;
@@ -2247,6 +2565,23 @@ static void draw_dyn_vertices(const RenderVertex *verts, size_t vert_count) {
     r_state.dyn_vbo_cursor += need_bytes;
 }
 
+void r_flush_batch(void) {
+    if (s_dyn_batch.count == 0) return;
+    uint64_t t0 = perf_now_ticks();
+    apply_gl_state_flags(s_dyn_batch.z_test, s_dyn_batch.z_upd, s_dyn_batch.z_decal,
+                         s_dyn_batch.use_alpha, s_dyn_batch.cull_mode);
+    bind_texture_with_filter(s_dyn_batch.tex);
+    gl33_shaders_use(s_dyn_batch.shader_id, &s_dyn_batch.ubo, s_dyn_batch.linear);
+    draw_dyn_vertices(s_dyn_batch.verts, s_dyn_batch.count);
+    uint64_t dt = perf_now_ticks() - t0;
+    if (s_dyn_batch.is_2d) {
+        g_perf_ticks_gl_2d += dt;
+    } else {
+        g_perf_ticks_gl_dyn += dt;
+    }
+    s_dyn_batch.count = 0;
+}
+
 void r_draw_dynamic_tris_tex(const RenderVertex *verts, size_t vert_count,
                              const StaticMaterial *mat, GPUTexture *tex,
                              const float model[4][4], bool is_2d) {
@@ -2254,8 +2589,14 @@ void r_draw_dynamic_tris_tex(const RenderVertex *verts, size_t vert_count,
     uint64_t t_dyn0 = perf_now_ticks();
     g_perf_cur.draw_dyn_calls++;
     g_perf_cur.draw_dyn_verts += (uint32_t)vert_count;
-    apply_material_gl_state(mat, is_2d);
-    bind_texture_with_filter(tex);
+
+    bool z_test  = !is_2d && (mat->geometry_mode & G_ZBUFFER) != 0;
+    bool z_upd   = !is_2d && (mat->other_mode_l & Z_UPD) != 0;
+    bool z_decal = (mat->other_mode_l & ZMODE_DEC) == ZMODE_DEC;
+    bool use_alpha = (mat->other_mode_l & (G_BL_A_MEM << 18)) == 0 &&
+                     ((mat->other_mode_l & FORCE_BL) != 0 || !(mat->other_mode_l & ALPHA_CVG_SEL));
+    uint32_t cull_mode = is_2d ? 0u : (mat->geometry_mode & G_CULL_BOTH);
+
     GL33UniformState ubo;
     float id_mat[4][4];
     if (!model) {
@@ -2264,8 +2605,59 @@ void r_draw_dynamic_tris_tex(const RenderVertex *verts, size_t vert_count,
     fill_uniform_state(&ubo, mat, model ? model : id_mat, tex, model == NULL);
     uint32_t shader_id = apply_filter_shader_opt(material_to_shader_id(mat, is_2d), tex);
     bool linear = tex ? tex->linear_filter : true;
-    gl33_shaders_use(shader_id, &ubo, linear);
 
+    if (vert_count <= GL33_BATCH_MAX_VERTS) {
+        if (s_dyn_batch.count > 0 &&
+            !s_dyn_batch.is_quad2d &&
+            s_dyn_batch.is_2d == is_2d &&
+            s_dyn_batch.shader_id == shader_id &&
+            s_dyn_batch.tex == tex &&
+            s_dyn_batch.z_test == z_test &&
+            s_dyn_batch.z_upd == z_upd &&
+            s_dyn_batch.z_decal == z_decal &&
+            s_dyn_batch.use_alpha == use_alpha &&
+            s_dyn_batch.cull_mode == cull_mode &&
+            s_dyn_batch.count + vert_count <= GL33_BATCH_MAX_VERTS &&
+            memcmp(&s_dyn_batch.ubo, &ubo, sizeof(GL33UniformState)) == 0) {
+            memcpy(&s_dyn_batch.verts[s_dyn_batch.count], verts, vert_count * sizeof(RenderVertex));
+            s_dyn_batch.count += (uint32_t)vert_count;
+            uint64_t dt_dyn = perf_now_ticks() - t_dyn0;
+            if (is_2d) g_perf_ticks_gl_2d += dt_dyn; else g_perf_ticks_gl_dyn += dt_dyn;
+            return;
+        }
+        if (s_dyn_batch.count > 0) {
+            uint64_t dt_pre = perf_now_ticks() - t_dyn0;
+            if (is_2d) g_perf_ticks_gl_2d += dt_pre; else g_perf_ticks_gl_dyn += dt_pre;
+            r_flush_batch();
+            t_dyn0 = perf_now_ticks();
+        }
+        memcpy(s_dyn_batch.verts, verts, vert_count * sizeof(RenderVertex));
+        s_dyn_batch.count = (uint32_t)vert_count;
+        s_dyn_batch.shader_id = shader_id;
+        s_dyn_batch.tex = tex;
+        s_dyn_batch.ubo = ubo;
+        s_dyn_batch.linear = linear;
+        s_dyn_batch.z_test = z_test;
+        s_dyn_batch.z_upd = z_upd;
+        s_dyn_batch.z_decal = z_decal;
+        s_dyn_batch.use_alpha = use_alpha;
+        s_dyn_batch.cull_mode = cull_mode;
+        s_dyn_batch.is_2d = is_2d;
+        s_dyn_batch.is_quad2d = false;
+        uint64_t dt_dyn = perf_now_ticks() - t_dyn0;
+        if (is_2d) g_perf_ticks_gl_2d += dt_dyn; else g_perf_ticks_gl_dyn += dt_dyn;
+        return;
+    }
+
+    if (s_dyn_batch.count > 0) {
+        uint64_t dt_pre = perf_now_ticks() - t_dyn0;
+        if (is_2d) g_perf_ticks_gl_2d += dt_pre; else g_perf_ticks_gl_dyn += dt_pre;
+        r_flush_batch();
+        t_dyn0 = perf_now_ticks();
+    }
+    apply_gl_state_flags(z_test, z_upd, z_decal, use_alpha, cull_mode);
+    bind_texture_with_filter(tex);
+    gl33_shaders_use(shader_id, &ubo, linear);
     draw_dyn_vertices(verts, vert_count);
     uint64_t dt_dyn = perf_now_ticks() - t_dyn0;
     if (is_2d) {
@@ -2291,31 +2683,6 @@ void r_draw_quad_2d(float x, float y, float w, float h,
     float y0 = 1.0f - (y / 120.0f);
     float y1 = 1.0f - ((y + h) / 120.0f);
 
-    RenderVertex quad[6] = {
-        {{x0, y0, 0.0f}, {color[0], color[1], color[2], color[3]}, {u0, v0}},
-        {{x0, y1, 0.0f}, {color[0], color[1], color[2], color[3]}, {u0, v1}},
-        {{x1, y1, 0.0f}, {color[0], color[1], color[2], color[3]}, {u1, v1}},
-        {{x0, y0, 0.0f}, {color[0], color[1], color[2], color[3]}, {u0, v0}},
-        {{x1, y1, 0.0f}, {color[0], color[1], color[2], color[3]}, {u1, v1}},
-        {{x1, y0, 0.0f}, {color[0], color[1], color[2], color[3]}, {u1, v0}},
-    };
-
-    static StaticMaterial quad_mat;
-    static GL33UniformState quad_ubo;
-    static bool quad_init = false;
-    if (!quad_init) {
-        memset(&quad_mat, 0, sizeof(quad_mat));
-        quad_mat.other_mode_l = FORCE_BL;
-        memset(&quad_ubo, 0, sizeof(quad_ubo));
-        r_mat4_identity(quad_ubo.mvp);
-        r_mat4_identity(quad_ubo.modelview);
-        for (int i = 0; i < 2; i++) {
-            quad_ubo.light_cols[i][3] = 1.0f;
-        }
-        quad_ubo.ambient_col[3] = 1.0f;
-        quad_init = true;
-    }
-
     uint32_t shader_id = GL33_OPT_ALPHA;
     float tw = 1.0f, th = 1.0f;
     if (tex) {
@@ -2329,14 +2696,53 @@ void r_draw_quad_2d(float x, float y, float w, float h,
         // SHADE only
         shader_id |= (GL33_CC_SHADE << 9) | (GL33_CC_SHADE << 21);
     }
-    bind_texture_with_filter(tex);
-    apply_material_gl_state(&quad_mat, true);
 
-    quad_ubo.tex_size[0][0] = tw; quad_ubo.tex_size[0][1] = th;
-    quad_ubo.tex_size[1][0] = tw; quad_ubo.tex_size[1][1] = th;
-    gl33_shaders_use(shader_id, &quad_ubo, tex ? tex->linear_filter : false);
+    if (s_dyn_batch.count > 0 &&
+        (!s_dyn_batch.is_quad2d ||
+         s_dyn_batch.shader_id != shader_id ||
+         s_dyn_batch.tex != tex ||
+         s_dyn_batch.count + 6 > GL33_BATCH_MAX_VERTS)) {
+        g_perf_ticks_gl_2d += (perf_now_ticks() - t_q0);
+        r_flush_batch();
+        t_q0 = perf_now_ticks();
+    }
 
-    draw_dyn_vertices(quad, 6);
+    if (s_dyn_batch.count == 0) {
+        static GL33UniformState quad_ubo;
+        static bool quad_init = false;
+        if (!quad_init) {
+            memset(&quad_ubo, 0, sizeof(quad_ubo));
+            r_mat4_identity(quad_ubo.mvp);
+            r_mat4_identity(quad_ubo.modelview);
+            quad_ubo.light_cols[0][3] = 1.0f;
+            quad_ubo.light_cols[1][3] = 1.0f;
+            quad_ubo.ambient_col[3] = 1.0f;
+            quad_init = true;
+        }
+        quad_ubo.tex_size[0][0] = tw; quad_ubo.tex_size[0][1] = th;
+        quad_ubo.tex_size[1][0] = tw; quad_ubo.tex_size[1][1] = th;
+
+        s_dyn_batch.shader_id = shader_id;
+        s_dyn_batch.tex = tex;
+        s_dyn_batch.ubo = quad_ubo;
+        s_dyn_batch.linear = tex ? tex->linear_filter : false;
+        s_dyn_batch.z_test = false;
+        s_dyn_batch.z_upd = false;
+        s_dyn_batch.z_decal = false;
+        s_dyn_batch.use_alpha = true;
+        s_dyn_batch.cull_mode = 0;
+        s_dyn_batch.is_2d = true;
+        s_dyn_batch.is_quad2d = true;
+    }
+
+    RenderVertex *v = &s_dyn_batch.verts[s_dyn_batch.count];
+    v[0] = (RenderVertex){{x0, y0, 0.0f}, {color[0], color[1], color[2], color[3]}, {u0, v0}};
+    v[1] = (RenderVertex){{x0, y1, 0.0f}, {color[0], color[1], color[2], color[3]}, {u0, v1}};
+    v[2] = (RenderVertex){{x1, y1, 0.0f}, {color[0], color[1], color[2], color[3]}, {u1, v1}};
+    v[3] = (RenderVertex){{x0, y0, 0.0f}, {color[0], color[1], color[2], color[3]}, {u0, v0}};
+    v[4] = (RenderVertex){{x1, y1, 0.0f}, {color[0], color[1], color[2], color[3]}, {u1, v1}};
+    v[5] = (RenderVertex){{x1, y0, 0.0f}, {color[0], color[1], color[2], color[3]}, {u1, v0}};
+    s_dyn_batch.count += 6;
     g_perf_ticks_gl_2d += (perf_now_ticks() - t_q0);
 }
 

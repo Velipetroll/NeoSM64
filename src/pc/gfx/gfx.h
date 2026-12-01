@@ -166,7 +166,10 @@ void r_init(uint32_t width, uint32_t height);
 void r_shutdown(void);
 
 void r_begin_frame(uint32_t width, uint32_t height);
+void r_begin_frame_clear(uint32_t width, uint32_t height, float r, float g, float b, float a);
 void r_clear_color(float r, float g, float b, float a);
+void r_flush_batch(void);
+void r_resolve_msaa(void);
 void r_end_frame(void);
 
 void r_set_camera(const float view[4][4], const float proj[4][4]);
