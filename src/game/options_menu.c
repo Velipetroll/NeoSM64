@@ -163,6 +163,28 @@ static const u8 *interpFpsChoices[] = {
     interpFpsStr[7],
 };
 
+static const u8 msaaLabel[] = {
+    ASCII_TO_DIALOG('M'), ASCII_TO_DIALOG('S'), ASCII_TO_DIALOG('A'), ASCII_TO_DIALOG('A'),
+    DIALOG_CHAR_TERMINATOR
+};
+
+static const u8 msaaStr[][16] = {
+    { ASCII_TO_DIALOG('O'), ASCII_TO_DIALOG('F'), ASCII_TO_DIALOG('F'), DIALOG_CHAR_TERMINATOR },
+    { ASCII_TO_DIALOG('2'), ASCII_TO_DIALOG('X'), DIALOG_CHAR_TERMINATOR },
+    { ASCII_TO_DIALOG('4'), ASCII_TO_DIALOG('X'), DIALOG_CHAR_TERMINATOR },
+    { ASCII_TO_DIALOG('8'), ASCII_TO_DIALOG('X'), DIALOG_CHAR_TERMINATOR },
+};
+
+static const u8 *msaaChoices[] = {
+    msaaStr[0],
+    msaaStr[1],
+    msaaStr[2],
+    msaaStr[3],
+};
+
+static const u32 msaaValues[4] = { 0, 2, 4, 8 };
+static u32 msaaMenuIdx = 2;
+
 static const u8 *vsyncChoices[] = {
     toggleStr[0],
     toggleStr[1],
@@ -289,6 +311,7 @@ static struct Option optsVideo[] = {
     DEF_OPT_TOGGLE( optsVideoStr[0], &configWindow.fullscreen ),
     DEF_OPT_TOGGLE( optsVideoStr[5], &configWindow.vsync ),
     DEF_OPT_CHOICE( interpFpsLabel,  &configInterpFps, interpFpsChoices ),
+    DEF_OPT_CHOICE( msaaLabel,       &msaaMenuIdx, msaaChoices ),
     DEF_OPT_CHOICE( optsVideoStr[1], &configFiltering, filterChoices ),
     DEF_OPT_TOGGLE( optsVideoStr[7], &configHUD ),
     DEF_OPT_BUTTON( optsVideoStr[4], optvideo_reset_window ),
@@ -435,6 +458,9 @@ static void optmenu_opt_change(struct Option *opt, s32 val) {
 
         case OPT_CHOICE:
             *opt->uval = wrap_add(*opt->uval, val, 0, opt->numChoices - 1);
+            if (opt->uval == &msaaMenuIdx) {
+                configMSAA = msaaValues[msaaMenuIdx];
+            }
             break;
 
         case OPT_SCROLL:
@@ -524,6 +550,11 @@ void optmenu_toggle(void) {
                 menuMain.scroll = 0;
             }
         }
+
+        if (configMSAA <= 1) msaaMenuIdx = 0;
+        else if (configMSAA <= 2) msaaMenuIdx = 1;
+        else if (configMSAA <= 4) msaaMenuIdx = 2;
+        else msaaMenuIdx = 3;
 
         currentMenu = &menuMain;
         optmenu_open = 1;
