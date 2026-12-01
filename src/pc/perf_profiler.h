@@ -51,6 +51,7 @@ typedef struct {
     uint32_t prev_cmd_lookups;
 } PerfFrameSample;
 
+extern bool g_perf_enabled;
 extern PerfFrameSample g_perf_cur;
 extern uint64_t g_perf_ticks_logic;
 extern uint64_t g_perf_ticks_audio;
@@ -58,9 +59,18 @@ extern uint64_t g_perf_ticks_gl_static;
 extern uint64_t g_perf_ticks_gl_dyn;
 extern uint64_t g_perf_ticks_gl_2d;
 
-uint64_t perf_now_ticks(void);
-uint32_t perf_ticks_to_us(uint64_t ticks);
+uint64_t perf_now_ticks_raw(void);
+uint32_t perf_ticks_to_us_raw(uint64_t ticks);
 
+static inline uint64_t perf_now_ticks(void) {
+    return g_perf_enabled ? perf_now_ticks_raw() : 0ULL;
+}
+
+static inline uint32_t perf_ticks_to_us(uint64_t ticks) {
+    return g_perf_enabled ? perf_ticks_to_us_raw(ticks) : 0u;
+}
+
+void perf_profiler_set_enabled(bool enabled);
 void perf_profiler_init(void);
 void perf_profiler_set_gl_info(const char *renderer, const char *version);
 void perf_profiler_begin_frame(void);

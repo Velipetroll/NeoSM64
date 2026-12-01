@@ -10,6 +10,7 @@
 
 #define PERF_MAX_SAMPLES 16384u
 
+bool g_perf_enabled = false;
 PerfFrameSample g_perf_cur;
 uint64_t g_perf_ticks_logic = 0;
 uint64_t g_perf_ticks_audio = 0;
@@ -27,6 +28,10 @@ static bool s_inited = false;
 static char s_gl_renderer[128] = "unknown";
 static char s_gl_version[128] = "unknown";
 
+void perf_profiler_set_enabled(bool enabled) {
+    g_perf_enabled = enabled;
+}
+
 void perf_profiler_set_gl_info(const char *renderer, const char *version) {
     if (renderer) {
         snprintf(s_gl_renderer, sizeof(s_gl_renderer), "%s", renderer);
@@ -36,7 +41,7 @@ void perf_profiler_set_gl_info(const char *renderer, const char *version) {
     }
 }
 
-uint64_t perf_now_ticks(void) {
+uint64_t perf_now_ticks_raw(void) {
 #ifdef HAVE_SDL2
     return (uint64_t)SDL_GetPerformanceCounter();
 #else
@@ -44,25 +49,26 @@ uint64_t perf_now_ticks(void) {
 #endif
 }
 
-uint32_t perf_ticks_to_us(uint64_t ticks) {
+uint32_t perf_ticks_to_us_raw(uint64_t ticks) {
     if (s_perf_freq == 0) return 0;
     return (uint32_t)((ticks * 1000000ULL) / s_perf_freq);
 }
 
 void perf_profiler_init(void) {
-    if (s_inited) return;
+    if (!g_perf_enabled || s_inited) return;
 #ifdef HAVE_SDL2
     s_perf_freq = (uint64_t)SDL_GetPerformanceFrequency();
     if (s_perf_freq == 0) s_perf_freq = 1000000ULL;
 #endif
     s_sample_count = 0;
     s_frame_counter = 0;
-    s_last_flush_ticks = perf_now_ticks();
+    s_last_flush_ticks = perf_now_ticks_raw();
     memset(&g_perf_cur, 0, sizeof(g_perf_cur));
     s_inited = true;
 }
 
 void perf_profiler_begin_frame(void) {
+    if (!g_perf_enabled) return;
     if (!s_inited) perf_profiler_init();
     memset(&g_perf_cur, 0, sizeof(g_perf_cur));
     g_perf_ticks_logic = 0;
@@ -71,15 +77,15 @@ void perf_profiler_begin_frame(void) {
     g_perf_ticks_gl_dyn = 0;
     g_perf_ticks_gl_2d = 0;
     g_perf_cur.frame_idx = s_frame_counter++;
-    s_frame_start_ticks = perf_now_ticks();
+    s_frame_start_ticks = perf_now_ticks_raw();
 }
 
 static void perf_profiler_flush_internal(bool write_csv);
 
 void perf_profiler_end_frame(int16_t level_num, uint16_t width, uint16_t height,
                              uint8_t msaa, uint8_t filter, uint8_t interp_fps_cfg, uint8_t vsync) {
-    if (!s_inited) return;
-    uint64_t now = perf_now_ticks();
+    if (!g_perf_enabled || !s_inited) return;
+    uint64_t now = perf_now_ticks_raw();
     g_perf_cur.total_us = perf_ticks_to_us(now - s_frame_start_ticks);
     g_perf_cur.logic_us = perf_ticks_to_us(g_perf_ticks_logic);
     g_perf_cur.audio_us = perf_ticks_to_us(g_perf_ticks_audio);
@@ -305,10 +311,13 @@ static void perf_profiler_flush_internal(bool write_csv) {
 }
 
 void perf_profiler_flush(void) {
+    if (!g_perf_enabled) return;
     perf_profiler_flush_internal(true);
 }
 
 void perf_profiler_shutdown(void) {
-    perf_profiler_flush_internal(true);
+    if (g_perf_enabled && s_inited) {
+        perf_profiler_flush_internal(true);
+    }
     s_inited = false;
 }

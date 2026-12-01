@@ -265,6 +265,7 @@ void main_func(void) {
     ;
 
     gfx_init(wm_api, NULL, window_title);
+    perf_profiler_set_enabled(gCLIOpts.Profile != 0);
     perf_profiler_init();
     wm_api->set_keyboard_callbacks(keyboard_on_key_down, keyboard_on_key_up, keyboard_on_all_keys_up);
 
