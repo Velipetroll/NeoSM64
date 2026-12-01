@@ -1,7 +1,9 @@
 #ifdef WAPI_SDL2
 
 #include <SDL2/SDL.h>
+#ifdef RAPI_GL33
 #include <SDL2/SDL_opengl.h>
+#endif
 
 #include <stdint.h>
 #include <stdio.h>
@@ -30,7 +32,9 @@
 #endif
 
 static SDL_Window *wnd;
+#ifdef RAPI_GL33
 static SDL_GLContext ctx = NULL;
+#endif
 static int inverted_scancode_table[512];
 static uint32_t cached_drawable_w = 0;
 static uint32_t cached_drawable_h = 0;
@@ -115,13 +119,17 @@ static void gfx_sdl_set_fullscreen(void) {
         SDL_ShowCursor(SDL_ENABLE);
         configWindow.exiting_fullscreen = true;
     }
+#ifdef RAPI_GL33
     SDL_GL_SetSwapInterval(configWindow.vsync);
+#endif
 }
 
 static void gfx_sdl_refresh_dimensions(void) {
     if (!wnd) return;
     int w = 0, h = 0;
+#ifdef RAPI_GL33
     SDL_GL_GetDrawableSize(wnd, &w, &h);
+#endif
     if (w <= 0 || h <= 0) {
         SDL_GetWindowSize(wnd, &w, &h);
     }
@@ -150,8 +158,10 @@ static void gfx_sdl_reset_dimension_and_pos(void) {
 
     SDL_SetWindowSize(wnd, configWindow.w, configWindow.h);
     SDL_SetWindowPosition(wnd, xpos, ypos);
+#ifdef RAPI_GL33
     // in case vsync changed
     SDL_GL_SetSwapInterval(configWindow.vsync);
+#endif
     gfx_sdl_refresh_dimensions();
 }
 
@@ -162,6 +172,17 @@ static void gfx_sdl_init(const char *window_title) {
     SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0");
     SDL_Init(SDL_INIT_VIDEO);
 
+    int xpos = (configWindow.x == WAPI_WIN_CENTERPOS) ? SDL_WINDOWPOS_CENTERED : configWindow.x;
+    int ypos = (configWindow.y == WAPI_WIN_CENTERPOS) ? SDL_WINDOWPOS_CENTERED : configWindow.y;
+
+#ifdef RAPI_D3D11
+    wnd = SDL_CreateWindow(
+        window_title,
+        xpos, ypos, configWindow.w, configWindow.h,
+        SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE
+    );
+    r_d3d11_attach_window(wnd);
+#else
     SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
     SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8);
     SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
@@ -175,9 +196,6 @@ static void gfx_sdl_init(const char *window_title) {
 #ifdef SDL_GL_CONTEXT_NO_ERROR
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_NO_ERROR, 1);
 #endif
-
-    int xpos = (configWindow.x == WAPI_WIN_CENTERPOS) ? SDL_WINDOWPOS_CENTERED : configWindow.x;
-    int ypos = (configWindow.y == WAPI_WIN_CENTERPOS) ? SDL_WINDOWPOS_CENTERED : configWindow.y;
 
     wnd = SDL_CreateWindow(
         window_title,
@@ -193,6 +211,7 @@ static void gfx_sdl_init(const char *window_title) {
 #endif
 
     SDL_GL_SetSwapInterval(configWindow.vsync);
+#endif
 
     gfx_sdl_set_fullscreen();
     gfx_sdl_refresh_dimensions();
@@ -349,7 +368,11 @@ static inline void sync_framerate_with_timer(void) {
 static void gfx_sdl_swap_buffers_begin(void) {
     // Swap after we finished rendering, only if this frame wasn't dropped.
     // This will wait for vblank if vsync is enabled and then update our window with our render.
+#ifdef RAPI_D3D11
+    r_d3d11_present(configWindow.vsync);
+#else
     SDL_GL_SwapWindow(wnd);
+#endif
 }
 
 static void gfx_sdl_swap_buffers_end(void) {
@@ -380,7 +403,9 @@ static void gfx_sdl_shutdown(void) {
     timeEndPeriod(1);
 #endif
     if (SDL_WasInit(0)) {
+#ifdef RAPI_GL33
         if (ctx) { SDL_GL_DeleteContext(ctx); ctx = NULL; }
+#endif
         if (wnd) { SDL_DestroyWindow(wnd); wnd = NULL; }
         SDL_Quit();
     }

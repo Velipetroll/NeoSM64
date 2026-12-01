@@ -251,7 +251,11 @@ void main_func(void) {
     gEffectsMemoryPool = mem_pool_init(0x4000, MEMORY_POOL_LEFT);
 
     wm_api = &gfx_sdl;
+#ifdef RAPI_D3D11
+    #define RAPI_NAME "Direct3D 11"
+#else
     #define RAPI_NAME "OpenGL 3.3 Core"
+#endif
 
     char window_title[96] =
     "Neo-SM64 (" RAPI_NAME ")"

@@ -59,8 +59,7 @@ NO_LDIV ?= 0
 
 # Backend selection
 
-# Renderer: GL33 (OpenGL 3.3 Core)
-RENDER_API := GL33
+# Renderer: D3D11 (Windows default) or GL33 (OpenGL 3.3 Core)
 # Window manager: SDL2
 WINDOW_API := SDL2
 # Audio backends: SDL1, SDL2
@@ -93,6 +92,12 @@ ifeq ($(TARGET_WEB),0)
   ifeq ($(HOST_OS),Windows)
     WINDOWS_BUILD := 1
   endif
+endif
+
+ifeq ($(WINDOWS_BUILD),1)
+  RENDER_API ?= D3D11
+else
+  RENDER_API ?= GL33
 endif
 
 # MXE overrides
@@ -488,13 +493,15 @@ BACKEND_LDFLAGS :=
 SDL1_USED := 0
 SDL2_USED := 0
 
-# OpenGL 3.3 Core + SDL2 backend
-ifeq ($(WINDOWS_BUILD),1)
-  BACKEND_LDFLAGS += -lopengl32
-else ifeq ($(OSX_BUILD),1)
-  BACKEND_LDFLAGS += -framework OpenGL
-else
-  BACKEND_LDFLAGS += -lGL
+# Graphics backend link flags
+ifeq ($(RENDER_API),GL33)
+  ifeq ($(WINDOWS_BUILD),1)
+    BACKEND_LDFLAGS += -lopengl32
+  else ifeq ($(OSX_BUILD),1)
+    BACKEND_LDFLAGS += -framework OpenGL
+  else
+    BACKEND_LDFLAGS += -lGL
+  endif
 endif
 
 ifneq (,$(findstring SDL2,$(AUDIO_API)$(WINDOW_API)$(CONTROLLER_API)))
