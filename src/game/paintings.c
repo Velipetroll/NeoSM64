@@ -1038,7 +1038,13 @@ static void display_painting_not_rippling_gl33(struct Painting *painting, Mat4 p
     float model[4][4], modelMid[4][4];
     painting_compute_model_gl33(painting, parent_mtx, model);
     painting_compute_model_gl33(painting, gMatStackMid[gMatStackIndex], modelMid);
+    if (painting->alpha < 0xFF) {
+        rq_set_mesh_env(255, 255, 255, painting->alpha);
+    }
     rq_push_static_mesh_pair(painting->normalDisplayList, modelMid, model, true, layer);
+    if (painting->alpha < 0xFF) {
+        rq_clear_mesh_state();
+    }
 }
 
 /**
