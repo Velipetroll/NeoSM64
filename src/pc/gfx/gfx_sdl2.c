@@ -19,9 +19,6 @@
 #include "../configfile.h"
 #include "../cliopts.h"
 #include "../perf_profiler.h"
-#ifdef _WIN32
-#include "dxgi_present.h"
-#endif
 
 #include "src/pc/controller/controller_keyboard.h"
 
@@ -103,7 +100,7 @@ const SDL_Scancode scancode_rmapping_nonextended[][2] = {
     {SDL_SCANCODE_KP_MULTIPLY, SDL_SCANCODE_PRINTSCREEN}
 };
 
-#define IS_FULLSCREEN() ((SDL_GetWindowFlags(wnd) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0)
+#define IS_FULLSCREEN() ((SDL_GetWindowFlags(wnd) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP)) != 0)
 
 static void gfx_sdl_set_fullscreen(void) {
     if (configWindow.reset)
@@ -111,7 +108,15 @@ static void gfx_sdl_set_fullscreen(void) {
     if (configWindow.fullscreen == IS_FULLSCREEN())
         return;
     if (configWindow.fullscreen) {
-        SDL_SetWindowFullscreen(wnd, SDL_WINDOW_FULLSCREEN_DESKTOP);
+        SDL_DisplayMode dm;
+        int disp = SDL_GetWindowDisplayIndex(wnd);
+        if (disp < 0) disp = 0;
+        if (SDL_GetDesktopDisplayMode(disp, &dm) == 0) {
+            SDL_SetWindowDisplayMode(wnd, &dm);
+        }
+        if (SDL_SetWindowFullscreen(wnd, SDL_WINDOW_FULLSCREEN) != 0) {
+            SDL_SetWindowFullscreen(wnd, SDL_WINDOW_FULLSCREEN_DESKTOP);
+        }
         SDL_ShowCursor(SDL_DISABLE);
     } else {
         SDL_SetWindowFullscreen(wnd, 0);
@@ -131,15 +136,6 @@ static void gfx_sdl_refresh_dimensions(void) {
     if (w > 0 && h > 0) {
         cached_drawable_w = (uint32_t)w;
         cached_drawable_h = (uint32_t)h;
-#ifdef _WIN32
-        if (dxgi_present_active()) {
-            if (dxgi_present_resize(cached_drawable_w, cached_drawable_h)) {
-                r_set_present_fbo(dxgi_present_get_fbo(), true);
-            } else {
-                r_set_present_fbo(0, false);
-            }
-        }
-#endif
     }
 }
 
@@ -208,9 +204,6 @@ static void gfx_sdl_init(const char *window_title) {
 
     gfx_sdl_set_fullscreen();
     gfx_sdl_refresh_dimensions();
-#ifdef _WIN32
-    dxgi_present_init(wnd, cached_drawable_w, cached_drawable_h);
-#endif
 
     perf_freq_u64 = SDL_GetPerformanceFrequency();
     perf_freq = (double)perf_freq_u64;
@@ -364,12 +357,6 @@ static inline void sync_framerate_with_timer(void) {
 static void gfx_sdl_swap_buffers_begin(void) {
     // Swap after we finished rendering, only if this frame wasn't dropped.
     // This will wait for vblank if vsync is enabled and then update our window with our render.
-#ifdef _WIN32
-    if (dxgi_present_active()) {
-        dxgi_present_swap(configWindow.vsync);
-        return;
-    }
-#endif
     SDL_GL_SwapWindow(wnd);
 }
 
@@ -398,7 +385,6 @@ static double gfx_sdl_get_time(void) {
 
 static void gfx_sdl_shutdown(void) {
 #ifdef _WIN32
-    dxgi_present_shutdown();
     timeEndPeriod(1);
 #endif
     if (SDL_WasInit(0)) {

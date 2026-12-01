@@ -8,9 +8,6 @@
 #include "../configfile.h"
 #if !defined(GFX_BAKER_ONLY) && !defined(GFX_STANDALONE_TEST)
 #include "../perf_profiler.h"
-#ifdef _WIN32
-#include "dxgi_present.h"
-#endif
 #endif
 
 /* ============================================================================
@@ -1753,11 +1750,6 @@ void gfx_init(struct GfxWindowManagerAPI *wapi, void *rapi_unused, const char *w
     if (init_h == 0) init_h = DESIRED_SCREEN_HEIGHT;
 
     r_init(init_w, init_h);
-#ifdef _WIN32
-    if (dxgi_present_active()) {
-        r_set_present_fbo(dxgi_present_get_fbo(), true);
-    }
-#endif
     r_set_filter_mode(configFiltering);
     r_set_msaa(configMSAA);
     mesh_cache_init();
