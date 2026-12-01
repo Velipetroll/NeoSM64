@@ -17,6 +17,9 @@
 #include "gfx.h"
 #include "../platform.h"
 #include "../perf_profiler.h"
+#ifdef _WIN32
+#include "dxgi_present.h"
+#endif
 
 #ifdef EXTERNAL_DATA
 #include <pthread.h>
@@ -250,6 +253,7 @@ static size_t ubo_cursor = 0;
 static uint8_t *ubo_mapped = NULL;
 static GL33UniformState last_ubo;
 static bool has_last_ubo = false;
+static bool s_shader_flip_y = false;
 
 static inline uint32_t shader_id_hash(uint32_t shader_id) {
     return ((shader_id * 0x9E3779B1u) >> 23) & SHADER_HASH_MASK;
@@ -357,7 +361,10 @@ static GL33ShaderEntry *create_shader(uint32_t shader_id) {
     vlen += snprintf(vs + vlen, sizeof(vs) - vlen,
         "void main() {\n"
         "    vec4 clip = u_MVP * vec4(a_Pos, 1.0);\n"
-        "    gl_Position = clip;\n");
+        "%s",
+        s_shader_flip_y
+            ? "    gl_Position = vec4(clip.x, -clip.y, clip.z, clip.w);\n"
+            : "    gl_Position = clip;\n");
 
     if (opt_lighting) {
         vlen += snprintf(vs + vlen, sizeof(vs) - vlen,
@@ -760,6 +767,8 @@ static struct {
     uint32_t msaa_height;
     bool msaa_active_this_frame;
     GLint target_fbo;
+    GLuint present_fbo;
+    bool flip_y;
     GLuint bound_fbo;
     bool multisample_on;
     bool state_valid;
@@ -1248,7 +1257,7 @@ void r_begin_frame_clear(uint32_t width, uint32_t height, float r, float g, floa
     r_state.height = height ? height : 1;
     r_state.has_inherited_cc = false;
     r_state.has_inherited_lights = false;
-    r_state.target_fbo = 0;
+    r_state.target_fbo = (GLint)r_state.present_fbo;
 
     if (r_state.use_persistent_buffers) {
         const uint32_t half_len = GL33_RING_FRAMES / GL33_RING_HALVES;
@@ -1279,9 +1288,9 @@ void r_begin_frame_clear(uint32_t width, uint32_t height, float r, float g, floa
         }
         r_state.msaa_active_this_frame = true;
     } else {
-        if (r_state.bound_fbo != 0) {
-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
-            r_state.bound_fbo = 0;
+        if (r_state.bound_fbo != r_state.present_fbo) {
+            glBindFramebuffer(GL_FRAMEBUFFER, r_state.present_fbo);
+            r_state.bound_fbo = r_state.present_fbo;
         }
         if (r_state.multisample_on) {
             glDisable(GL_MULTISAMPLE);
@@ -1346,7 +1355,7 @@ void r_resolve_msaa(void) {
         r_state.cur_scissor_on = false;
     }
     glBindFramebuffer(GL_READ_FRAMEBUFFER, r_state.msaa_fbo);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, r_state.present_fbo);
     glBlitFramebuffer(0, 0, (GLsizei)r_state.width, (GLsizei)r_state.height,
                       0, 0, (GLsizei)r_state.width, (GLsizei)r_state.height,
                       GL_COLOR_BUFFER_BIT, GL_NEAREST);
@@ -1354,8 +1363,8 @@ void r_resolve_msaa(void) {
         static const GLenum k_attachments[2] = { GL_COLOR_ATTACHMENT0, GL_DEPTH_ATTACHMENT };
         pfn_glInvalidateFramebuffer(GL_READ_FRAMEBUFFER, 2, k_attachments);
     }
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    r_state.bound_fbo = 0;
+    glBindFramebuffer(GL_FRAMEBUFFER, r_state.present_fbo);
+    r_state.bound_fbo = r_state.present_fbo;
     if (r_state.multisample_on) {
         glDisable(GL_MULTISAMPLE);
         r_state.multisample_on = false;
@@ -1407,7 +1416,7 @@ void r_set_lights(const RenderLights *lights) {
 
 void r_set_scissor(int x, int y, int w, int h) {
     int sx = x;
-    int sy = (int)r_state.height - (y + h);
+    int sy = r_state.flip_y ? y : ((int)r_state.height - (y + h));
     int sw = w > 0 ? w : 0;
     int sh = h > 0 ? h : 0;
     bool need_enable = !r_state.cur_scissor_on;
@@ -1458,6 +1467,38 @@ void r_set_filter_mode(uint32_t mode) {
 
 void r_set_msaa(uint32_t samples) {
     r_state.msaa_requested = samples;
+}
+
+void r_set_present_fbo(uint32_t fbo, bool flip_y) {
+    r_state.present_fbo = (GLuint)fbo;
+    r_state.target_fbo = (GLint)fbo;
+    r_state.bound_fbo = 0xFFFFFFFFu;
+    if (r_state.flip_y != flip_y || s_shader_flip_y != flip_y) {
+        r_state.flip_y = flip_y;
+        s_shader_flip_y = flip_y;
+        glFrontFace(flip_y ? GL_CW : GL_CCW);
+        if (shader_pool_count > 0) {
+            for (size_t i = 0; i < shader_pool_count; i++) {
+                glDeleteProgram(shader_pool[i].program);
+            }
+            shader_pool_count = 0;
+            memset(shader_hash, 0xFF, sizeof(shader_hash));
+            last_shader = NULL;
+            current_program = 0;
+        }
+    }
+    {
+        char ver_buf[128];
+        const char *ver = (const char *)glGetString(GL_VERSION);
+        int tearing = 0;
+#ifdef _WIN32
+        tearing = dxgi_present_has_tearing() ? 1 : 0;
+#endif
+        snprintf(ver_buf, sizeof(ver_buf), "%s [persist=%d invfb=%d dxgi=%d tear=%d]",
+                 ver ? ver : "?", r_state.use_persistent_buffers ? 1 : 0,
+                 pfn_glInvalidateFramebuffer ? 1 : 0, fbo ? 1 : 0, tearing);
+        perf_profiler_set_gl_info((const char *)glGetString(GL_RENDERER), ver_buf);
+    }
 }
 
 static GLenum desired_gl_mag_filter(const GPUTexture *tex) {
