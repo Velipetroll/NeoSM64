@@ -47,6 +47,8 @@ Medido en el interior del castillo (Sala de Espejos):
 | OpenGL 3.3 Core (optimizado, MSAA Off) | 2,020 FPS | 2,058 FPS | 117.0 µs |
 | **Direct3D 11 nativo (por defecto)** | **3,532 FPS** | **3,774 FPS** *(p10: 5,051 FPS)* | **26.4 µs** |
 
+> **GPU de pruebas:** NVIDIA GeForce GTX 1650 (arquitectura Turing TU117, 896 núcleos CUDA, 4 GB VRAM, bus de 128 bits).
+
 ---
 
 ## Compilación (Windows / MSYS2 MinGW64)
