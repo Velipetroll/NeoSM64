@@ -128,7 +128,7 @@ static size_t calc_pal_bytes(uint8_t siz) {
     return (siz == G_IM_SIZ_4b) ? (16 * 2) : (256 * 2);
 }
 
-static void write_mat(FILE *f, const StaticMaterial *m, uint32_t tex_id, uint32_t pal_id) {
+static void write_mat(FILE *f, const StaticMaterial *m, uint32_t tex_id, uint32_t pal_id, uint32_t tex1_id) {
     fprintf(f, "{0x%08Xu,0x%08Xu,0x%08Xu,0x%08Xu,0x%08Xu,%uu,%uu,%s,",
             m->cc_w0, m->cc_w1, m->geometry_mode, m->other_mode_l, m->other_mode_h,
             (unsigned)m->tex_scale_s, (unsigned)m->tex_scale_t,
@@ -148,12 +148,18 @@ static void write_mat(FILE *f, const StaticMaterial *m, uint32_t tex_id, uint32_
             m->prim_color[0], m->prim_color[1], m->prim_color[2], m->prim_color[3],
             m->fog_color[0], m->fog_color[1], m->fog_color[2], m->fog_color[3],
             (unsigned)m->num_lights);
-    fprintf(f, "{{%d,%d,%d},{%d,%d,%d}},{{%u,%u,%u},{%u,%u,%u}},{%u,%u,%u}}",
+    fprintf(f, "{{%d,%d,%d},{%d,%d,%d}},{{%u,%u,%u},{%u,%u,%u}},{%u,%u,%u},0.0f,0.0f,",
             (int)m->light_dirs[0][0], (int)m->light_dirs[0][1], (int)m->light_dirs[0][2],
             (int)m->light_dirs[1][0], (int)m->light_dirs[1][1], (int)m->light_dirs[1][2],
             (unsigned)m->light_cols[0][0], (unsigned)m->light_cols[0][1], (unsigned)m->light_cols[0][2],
             (unsigned)m->light_cols[1][0], (unsigned)m->light_cols[1][1], (unsigned)m->light_cols[1][2],
             (unsigned)m->ambient_col[0], (unsigned)m->ambient_col[1], (unsigned)m->ambient_col[2]);
+    if (tex1_id != UINT32_MAX) fprintf(f, "sPrebakedBlob_%u,", tex1_id);
+    else fprintf(f, "NULL,");
+    fprintf(f, "%uu,%uu,%uu,%uu,%uu,%uu}",
+            (unsigned)m->tex1_fmt, (unsigned)m->tex1_siz,
+            (unsigned)m->tex1_width, (unsigned)m->tex1_height,
+            (unsigned)m->tex1_cms, (unsigned)m->tex1_cmt);
 }
 
 int main(int argc, char **argv) {
@@ -165,6 +171,7 @@ int main(int argc, char **argv) {
     StaticMaterial *trailing = (StaticMaterial *)calloc(kNumSymbols, sizeof(StaticMaterial));
     uint32_t **sub_tex_ids = (uint32_t **)calloc(kNumSymbols, sizeof(uint32_t *));
     uint32_t **sub_pal_ids = (uint32_t **)calloc(kNumSymbols, sizeof(uint32_t *));
+    uint32_t **sub_tex1_ids = (uint32_t **)calloc(kNumSymbols, sizeof(uint32_t *));
 
     for (size_t i = 0; i < kNumSymbols; i++) {
         dl2mesh_bake_ex(kSymbols[i].ptr, &meshes[i], &trailing[i]);
@@ -172,18 +179,24 @@ int main(int argc, char **argv) {
         if (sc > 0) {
             sub_tex_ids[i] = (uint32_t *)malloc(sc * sizeof(uint32_t));
             sub_pal_ids[i] = (uint32_t *)malloc(sc * sizeof(uint32_t));
+            sub_tex1_ids[i] = (uint32_t *)malloc(sc * sizeof(uint32_t));
             for (uint32_t s = 0; s < sc; s++) {
                 const StaticMaterial *m = &meshes[i].submeshes[s].material;
                 uint32_t tid = UINT32_MAX;
                 uint32_t pid = UINT32_MAX;
+                uint32_t tid1 = UINT32_MAX;
                 if (m->tex_on && m->tex_addr && m->tex_width > 0 && m->tex_height > 0) {
                     tid = register_blob(m->tex_addr, calc_tex_bytes(m->tex_siz, m->tex_width, m->tex_height));
                     if (m->tex_fmt == G_IM_FMT_CI && m->pal_addr) {
                         pid = register_blob(m->pal_addr, calc_pal_bytes(m->tex_siz));
                     }
                 }
+                if (m->tex_on && m->tex1_addr && m->tex1_width > 0 && m->tex1_height > 0) {
+                    tid1 = register_blob(m->tex1_addr, calc_tex_bytes(m->tex1_siz, m->tex1_width, m->tex1_height));
+                }
                 sub_tex_ids[i][s] = tid;
                 sub_pal_ids[i][s] = pid;
+                sub_tex1_ids[i][s] = tid1;
             }
         }
     }
@@ -243,7 +256,7 @@ int main(int argc, char **argv) {
             for (uint32_t s = 0; s < m->submesh_count; s++) {
                 const StaticSubMesh *sm = &m->submeshes[s];
                 fprintf(f, "{%uu,%uu,", sm->index_offset, sm->index_count);
-                write_mat(f, &sm->material, sub_tex_ids[i][s], sub_pal_ids[i][s]);
+                write_mat(f, &sm->material, sub_tex_ids[i][s], sub_pal_ids[i][s], sub_tex1_ids[i][s]);
                 fprintf(f, "},\n");
             }
             fprintf(f, "};\n");
@@ -266,7 +279,7 @@ int main(int argc, char **argv) {
         else fprintf(f, "NULL,0u,");
         fprintf(f, "{%.6ff,%.6ff,%.6ff},%.6ff},",
                 m->bounds_center[0], m->bounds_center[1], m->bounds_center[2], m->bounds_radius);
-        write_mat(f, &trailing[i], UINT32_MAX, UINT32_MAX);
+        write_mat(f, &trailing[i], UINT32_MAX, UINT32_MAX, UINT32_MAX);
         fprintf(f, "},\n");
     }
     fprintf(f, "};\n");

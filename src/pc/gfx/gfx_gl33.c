@@ -263,7 +263,7 @@ static const char *cc_rgb_expr(uint8_t code) {
         case GL33_CC_SHADE:   return "v_Color.rgb";
         case GL33_CC_ENV:     return "u_EnvCol.rgb";
         case GL33_CC_TEXEL0A: return "vec3(tex0.a)";
-        case GL33_CC_LOD:     return "vec3(0.0)";
+        case GL33_CC_LOD:     return "vec3(lod_frac)";
         case GL33_CC_0:
         default:              return "vec3(0.0)";
     }
@@ -277,7 +277,7 @@ static const char *cc_alpha_expr(uint8_t code) {
         case GL33_CC_SHADE:   return "v_Color.a";
         case GL33_CC_ENV:     return "u_EnvCol.a";
         case GL33_CC_TEXEL0A: return "tex0.a";
-        case GL33_CC_LOD:     return "0.0";
+        case GL33_CC_LOD:     return "lod_frac";
         case GL33_CC_0:
         default:              return "0.0";
     }
@@ -322,9 +322,13 @@ static GL33ShaderEntry *create_shader(uint32_t shader_id) {
     bool opt_three_pt = (shader_id & GL33_OPT_THREE_POINT) != 0;
     bool use_tex0     = cc_uses_tex(shader_id, 0);
     bool use_tex1     = cc_uses_tex(shader_id, 1);
+    bool use_lod      = false;
+    for (int i = 0; i < 8; i++) {
+        if (((shader_id >> (i * 3)) & 7) == GL33_CC_LOD) { use_lod = true; break; }
+    }
 
     bool use_any_tex  = use_tex0 || use_tex1;
-    bool uv_norm_in_vs = (!opt_three_pt && use_tex0 && !use_tex1);
+    bool uv_norm_in_vs = (!opt_three_pt && use_tex0 && !use_tex1 && !use_lod);
 
     char vs[4096];
     int vlen = 0;
@@ -465,6 +469,13 @@ static GL33ShaderEntry *create_shader(uint32_t shader_id) {
             opt_three_pt
                 ? "    vec4 tex1 = tex2D3PointFilter(u_Tex1, v_UV, u_TexSize.zw);\n"
                 : "    vec4 tex1 = textureLod(u_Tex1, v_UV / max(u_TexSize.zw, vec2(1.0)), 0.0);\n");
+    }
+    if (use_lod) {
+        flen += snprintf(fs + flen, sizeof(fs) - flen,
+            "    vec2 lod_duv_dx = dFdx(v_UV) * u_TexOffset.z;\n"
+            "    vec2 lod_duv_dy = dFdy(v_UV) * u_TexOffset.z;\n"
+            "    float lod_dd = max(length(lod_duv_dx), length(lod_duv_dy));\n"
+            "    float lod_frac = clamp(log2(max(lod_dd, 1.0)), 0.0, 1.0);\n");
     }
 
     flen += snprintf(fs + flen, sizeof(fs) - flen,
@@ -711,6 +722,7 @@ typedef struct {
     uint32_t shader_id;
     StaticMaterial mat;
     GPUTexture *tex;
+    GPUTexture *tex1;
     bool has_mat_lights;
     float light_dirs[GL33_MAX_LIGHTS][4];
     float light_cols[GL33_MAX_LIGHTS][4];
@@ -2249,6 +2261,12 @@ GPUMesh *r_upload_static_mesh(const StaticMesh *mesh) {
                                             src->material.tex_width, src->material.tex_height,
                                             src->material.pal_addr, src->material.tex_cms, src->material.tex_cmt, linear);
         }
+        if (src->material.tex_on && src->material.tex1_addr) {
+            bool linear = (src->material.other_mode_h & (3u << G_MDSFT_TEXTFILT)) != G_TF_POINT;
+            dst->tex1 = r_upload_texture_n64(src->material.tex1_addr, src->material.tex1_fmt, src->material.tex1_siz,
+                                             src->material.tex1_width, src->material.tex1_height,
+                                             src->material.pal_addr, src->material.tex1_cms, src->material.tex1_cmt, linear);
+        }
         precompute_mat_lights(&src->material, &dst->has_mat_lights,
                               dst->light_dirs, dst->light_cols, dst->ambient_col);
         for (int i = 0; i < 4; i++) {
@@ -2258,6 +2276,8 @@ GPUMesh *r_upload_static_mesh(const StaticMesh *mesh) {
         }
         float tw = dst->tex ? (float)dst->tex->width  : (src->material.tex_width  ? (float)src->material.tex_width  : 1.0f);
         float th = dst->tex ? (float)dst->tex->height : (src->material.tex_height ? (float)src->material.tex_height : 1.0f);
+        float tw1 = dst->tex1 ? (float)dst->tex1->width  : (src->material.tex1_width  ? (float)src->material.tex1_width  : tw);
+        float th1 = dst->tex1 ? (float)dst->tex1->height : (src->material.tex1_height ? (float)src->material.tex1_height : th);
         if (src->material.geometry_mode & G_TEXTURE_GEN) {
             dst->tex_scale[0] = src->material.tex_scale_s * (1.0f / 32.0f);
             dst->tex_scale[1] = src->material.tex_scale_t * (1.0f / 32.0f);
@@ -2265,8 +2285,8 @@ GPUMesh *r_upload_static_mesh(const StaticMesh *mesh) {
             dst->tex_scale[0] = (src->material.tex_scale_s * (1.0f / 65536.0f)) * tw;
             dst->tex_scale[1] = (src->material.tex_scale_t * (1.0f / 65536.0f)) * th;
         }
-        dst->tex_size[0][0] = tw; dst->tex_size[0][1] = th;
-        dst->tex_size[1][0] = tw; dst->tex_size[1][1] = th;
+        dst->tex_size[0][0] = tw;  dst->tex_size[0][1] = th;
+        dst->tex_size[1][0] = tw1; dst->tex_size[1][1] = th1;
     }
 
     return gpu;
@@ -2276,6 +2296,7 @@ void r_free_static_mesh(GPUMesh *mesh) {
     if (!mesh) return;
     for (uint32_t s = 0; s < mesh->submesh_count; s++) {
         r_free_texture(mesh->submeshes[s].tex);
+        r_free_texture(mesh->submeshes[s].tex1);
     }
     free(mesh->submeshes);
     if (mesh->ebo) glDeleteBuffers(1, &mesh->ebo);
@@ -2452,6 +2473,11 @@ static void draw_static_mesh_internal(GPUMesh *mesh, const float model[4][4],
 
         apply_material_gl_state(m, is_2d_state);
         bind_texture_with_filter(sm->tex);
+        if (sm->tex1) {
+            pfn_glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, sm->tex1->gl_tex);
+            pfn_glActiveTexture(GL_TEXTURE0);
+        }
 
         if (!(m->state_flags & SM64_MAT_HAS_STATE_FLAGS) || (m->state_flags & SM64_MAT_HAS_LIGHTS)) {
             if (sm->has_mat_lights) {
@@ -2491,6 +2517,7 @@ static void draw_static_mesh_internal(GPUMesh *mesh, const float model[4][4],
         memcpy(ubo.tex_size, sm->tex_size, sizeof(ubo.tex_size));
         ubo.tex_offset[0] = m->tex_ofs_s;
         ubo.tex_offset[1] = m->tex_ofs_t;
+        ubo.tex_offset[2] = (float)r_state.height / 240.0f;
 
         uint32_t sid = (!is_2d_state && !mat_modified)
                        ? sm->shader_id

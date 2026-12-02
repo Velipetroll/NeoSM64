@@ -146,6 +146,7 @@ typedef struct {
     uint32_t shader_id;
     StaticMaterial mat;
     GPUTexture *tex;
+    GPUTexture *tex1;
     bool has_mat_lights;
     float light_dirs[D3D11_MAX_LIGHTS][4];
     float light_cols[D3D11_MAX_LIGHTS][4];
@@ -251,6 +252,8 @@ static struct {
     ID3D11Buffer *bound_ib;
     ID3D11ShaderResourceView *bound_srv;
     ID3D11SamplerState *bound_sampler;
+    ID3D11ShaderResourceView *bound_srv1;
+    ID3D11SamplerState *bound_sampler1;
 } d3d;
 
 static struct {
@@ -303,7 +306,7 @@ static const char *cc_rgb_expr(uint8_t code) {
         case D3D11_CC_SHADE:   return "input.color.rgb";
         case D3D11_CC_ENV:     return "u_EnvCol.rgb";
         case D3D11_CC_TEXEL0A: return "tex0.aaa";
-        case D3D11_CC_LOD:     return "float3(0.0, 0.0, 0.0)";
+        case D3D11_CC_LOD:     return "float3(lod_frac, lod_frac, lod_frac)";
         case D3D11_CC_0:
         default:               return "float3(0.0, 0.0, 0.0)";
     }
@@ -317,7 +320,7 @@ static const char *cc_alpha_expr(uint8_t code) {
         case D3D11_CC_SHADE:   return "input.color.a";
         case D3D11_CC_ENV:     return "u_EnvCol.a";
         case D3D11_CC_TEXEL0A: return "tex0.a";
-        case D3D11_CC_LOD:     return "0.0";
+        case D3D11_CC_LOD:     return "lod_frac";
         case D3D11_CC_0:
         default:               return "0.0";
     }
@@ -329,6 +332,13 @@ static bool cc_uses_tex(uint32_t shader_id, int tex_idx) {
         uint8_t c = (shader_id >> (i * 3)) & 7;
         if (c == target) return true;
         if (tex_idx == 0 && c == D3D11_CC_TEXEL0A) return true;
+    }
+    return false;
+}
+
+static bool cc_uses_lod(uint32_t shader_id) {
+    for (int i = 0; i < 8; i++) {
+        if (((shader_id >> (i * 3)) & 7) == D3D11_CC_LOD) return true;
     }
     return false;
 }
@@ -347,8 +357,9 @@ static D3D11ShaderEntry *create_shader(uint32_t shader_id) {
     bool opt_three_pt  = (shader_id & D3D11_OPT_THREE_POINT) != 0;
     bool use_tex0      = cc_uses_tex(shader_id, 0);
     bool use_tex1      = cc_uses_tex(shader_id, 1);
+    bool use_lod       = cc_uses_lod(shader_id);
     bool use_any_tex   = use_tex0 || use_tex1;
-    bool uv_norm_in_vs = (!opt_three_pt && use_tex0 && !use_tex1);
+    bool uv_norm_in_vs = (!opt_three_pt && use_tex0 && !use_tex1 && !use_lod);
 
     char hlsl[8192];
     int len = 0;
@@ -436,6 +447,11 @@ static D3D11ShaderEntry *create_shader(uint32_t shader_id) {
             "Texture2D u_Tex0 : register(t0);\n"
             "SamplerState u_Samp0 : register(s0);\n");
     }
+    if (use_tex1) {
+        len += snprintf(hlsl + len, sizeof(hlsl) - len,
+            "Texture2D u_Tex1 : register(t1);\n"
+            "SamplerState u_Samp1 : register(s1);\n");
+    }
     if (opt_three_pt && use_any_tex) {
         len += snprintf(hlsl + len, sizeof(hlsl) - len,
             "float4 tex2D3PointFilter(Texture2D tex, SamplerState samp, float2 uvTexels, float2 texSize) {\n"
@@ -474,8 +490,15 @@ static D3D11ShaderEntry *create_shader(uint32_t shader_id) {
     if (use_tex1) {
         len += snprintf(hlsl + len, sizeof(hlsl) - len,
             opt_three_pt
-                ? "    float4 tex1 = tex2D3PointFilter(u_Tex0, u_Samp0, input.uv, u_TexSize.zw);\n"
-                : "    float4 tex1 = u_Tex0.SampleLevel(u_Samp0, input.uv / max(u_TexSize.zw, float2(1.0, 1.0)), 0.0);\n");
+                ? "    float4 tex1 = tex2D3PointFilter(u_Tex1, u_Samp1, input.uv, u_TexSize.zw);\n"
+                : "    float4 tex1 = u_Tex1.SampleLevel(u_Samp1, input.uv / max(u_TexSize.zw, float2(1.0, 1.0)), 0.0);\n");
+    }
+    if (use_lod) {
+        len += snprintf(hlsl + len, sizeof(hlsl) - len,
+            "    float2 lod_duv_dx = ddx(input.uv) * u_TexOffset.z;\n"
+            "    float2 lod_duv_dy = ddy(input.uv) * u_TexOffset.z;\n"
+            "    float lod_dd = max(length(lod_duv_dx), length(lod_duv_dy));\n"
+            "    float lod_frac = saturate(log2(max(lod_dd, 1.0)));\n");
     }
     len += snprintf(hlsl + len, sizeof(hlsl) - len,
         "    float3 rgb = (%s - %s) * %s + %s;\n",
@@ -745,6 +768,24 @@ static void bind_texture_with_sampler(GPUTexture *tex) {
     if (d3d.bound_sampler != samp) {
         ID3D11DeviceContext_PSSetSamplers(d3d.ctx, 0, 1, &samp);
         d3d.bound_sampler = samp;
+    }
+}
+
+static void bind_texture1_with_sampler(GPUTexture *tex) {
+    ID3D11ShaderResourceView *want_srv = tex ? tex->srv : NULL;
+    if (d3d.bound_srv1 != want_srv) {
+        ID3D11DeviceContext_PSSetShaderResources(d3d.ctx, 1, 1, &want_srv);
+        d3d.bound_srv1 = want_srv;
+        g_perf_cur.tex_binds++;
+    }
+    if (!tex) return;
+    int ws = wrap_mode_idx(tex->cms);
+    int wt = wrap_mode_idx(tex->cmt);
+    int lin = desired_linear_idx(tex);
+    ID3D11SamplerState *samp = d3d.samplers[ws][wt][lin];
+    if (d3d.bound_sampler1 != samp) {
+        ID3D11DeviceContext_PSSetSamplers(d3d.ctx, 1, 1, &samp);
+        d3d.bound_sampler1 = samp;
     }
 }
 
@@ -1675,6 +1716,11 @@ void r_free_texture(GPUTexture *tex) {
             ID3D11DeviceContext_PSSetShaderResources(d3d.ctx, 0, 1, &null_srv);
             d3d.bound_srv = NULL;
         }
+        if (d3d.bound_srv1 == tex->srv) {
+            ID3D11ShaderResourceView *null_srv = NULL;
+            ID3D11DeviceContext_PSSetShaderResources(d3d.ctx, 1, 1, &null_srv);
+            d3d.bound_srv1 = NULL;
+        }
         ID3D11ShaderResourceView_Release(tex->srv);
     }
     if (tex->d3d_tex) ID3D11Texture2D_Release(tex->d3d_tex);
@@ -2151,6 +2197,12 @@ GPUMesh *r_upload_static_mesh(const StaticMesh *mesh) {
                                             src->material.tex_width, src->material.tex_height,
                                             src->material.pal_addr, src->material.tex_cms, src->material.tex_cmt, linear);
         }
+        if (src->material.tex_on && src->material.tex1_addr) {
+            bool linear = (src->material.other_mode_h & (3u << G_MDSFT_TEXTFILT)) != G_TF_POINT;
+            dst->tex1 = r_upload_texture_n64(src->material.tex1_addr, src->material.tex1_fmt, src->material.tex1_siz,
+                                             src->material.tex1_width, src->material.tex1_height,
+                                             src->material.pal_addr, src->material.tex1_cms, src->material.tex1_cmt, linear);
+        }
         precompute_mat_lights(&src->material, &dst->has_mat_lights,
                               dst->light_dirs, dst->light_cols, dst->ambient_col);
         for (int i = 0; i < 4; i++) {
@@ -2160,6 +2212,8 @@ GPUMesh *r_upload_static_mesh(const StaticMesh *mesh) {
         }
         float tw = dst->tex ? (float)dst->tex->width  : (src->material.tex_width  ? (float)src->material.tex_width  : 1.0f);
         float th = dst->tex ? (float)dst->tex->height : (src->material.tex_height ? (float)src->material.tex_height : 1.0f);
+        float tw1 = dst->tex1 ? (float)dst->tex1->width  : (src->material.tex1_width  ? (float)src->material.tex1_width  : tw);
+        float th1 = dst->tex1 ? (float)dst->tex1->height : (src->material.tex1_height ? (float)src->material.tex1_height : th);
         if (src->material.geometry_mode & G_TEXTURE_GEN) {
             dst->tex_scale[0] = src->material.tex_scale_s * (1.0f / 32.0f);
             dst->tex_scale[1] = src->material.tex_scale_t * (1.0f / 32.0f);
@@ -2167,8 +2221,8 @@ GPUMesh *r_upload_static_mesh(const StaticMesh *mesh) {
             dst->tex_scale[0] = (src->material.tex_scale_s * (1.0f / 65536.0f)) * tw;
             dst->tex_scale[1] = (src->material.tex_scale_t * (1.0f / 65536.0f)) * th;
         }
-        dst->tex_size[0][0] = tw; dst->tex_size[0][1] = th;
-        dst->tex_size[1][0] = tw; dst->tex_size[1][1] = th;
+        dst->tex_size[0][0] = tw;  dst->tex_size[0][1] = th;
+        dst->tex_size[1][0] = tw1; dst->tex_size[1][1] = th1;
     }
 
     return gpu;
@@ -2178,6 +2232,7 @@ void r_free_static_mesh(GPUMesh *mesh) {
     if (!mesh) return;
     for (uint32_t s = 0; s < mesh->submesh_count; s++) {
         r_free_texture(mesh->submeshes[s].tex);
+        r_free_texture(mesh->submeshes[s].tex1);
     }
     free(mesh->submeshes);
     if (mesh->ib) {
@@ -2266,7 +2321,7 @@ static void draw_static_mesh_internal(GPUMesh *mesh, const float model[4][4],
     }
     ubo.fog_params[0] = 0.0f;
     ubo.fog_params[1] = 0.0f;
-    ubo.tex_offset[2] = 0.0f;
+    ubo.tex_offset[2] = (float)d3d.height / 240.0f;
     ubo.tex_offset[3] = 0.0f;
     bool ubo_has_scene_lights = false;
     bool env_is_translucent = (env_override && env_override[3] < 0.999f);
@@ -2362,6 +2417,7 @@ static void draw_static_mesh_internal(GPUMesh *mesh, const float model[4][4],
 
         apply_material_d3d_state(m, is_2d_state);
         bind_texture_with_sampler(sm->tex);
+        if (sm->tex1) bind_texture1_with_sampler(sm->tex1);
 
         if (!(m->state_flags & SM64_MAT_HAS_STATE_FLAGS) || (m->state_flags & SM64_MAT_HAS_LIGHTS)) {
             if (sm->has_mat_lights) {

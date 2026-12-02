@@ -19,6 +19,9 @@ typedef struct {
     uint16_t tile_uls, tile_ult, tile_lrs, tile_lrt;
     uint32_t tile_line_bytes;
     uint32_t loaded_bytes;
+    const void *pending_timg;
+    uint16_t tile_tmem[8];
+    bool has_tile1;
 
     StaticVertex *vertices;
     uint32_t vertex_count;
@@ -200,21 +203,35 @@ static void run_dl(BakerState *st, const Gfx *cmd) {
             }
             case G_SETTIMG:
                 if (is_valid_host_ptr((uintptr_t)cmd->words.w1)) {
-                    st->mat.tex_addr = (const void *)(uintptr_t)cmd->words.w1;
-                    st->mat.tex_id_hash = hash_ptr(st->mat.tex_addr);
+                    st->pending_timg = (const void *)(uintptr_t)cmd->words.w1;
+                    if (!st->has_tile1) {
+                        st->mat.tex_addr = st->pending_timg;
+                        st->mat.tex_id_hash = hash_ptr(st->mat.tex_addr);
+                    }
                 } else {
-                    st->mat.tex_addr = NULL;
-                    st->mat.tex_id_hash = 0;
+                    st->pending_timg = NULL;
+                    if (!st->has_tile1) {
+                        st->mat.tex_addr = NULL;
+                        st->mat.tex_id_hash = 0;
+                    }
                 }
                 break;
             case G_SETTILE: {
                 uint8_t tile = (uint8_t)C1(24, 3);
+                uint16_t tmem = (uint16_t)C0(0, 9);
+                st->tile_tmem[tile] = tmem;
                 if (tile == G_TX_RENDERTILE) {
                     st->mat.tex_fmt = (uint8_t)C0(21, 3);
                     st->mat.tex_siz = (uint8_t)C0(19, 2);
                     st->tile_line_bytes = C0(9, 9) * 8;
                     st->mat.tex_cmt = (uint8_t)C1(18, 2);
                     st->mat.tex_cms = (uint8_t)C1(8, 2);
+                } else if (tile == G_TX_RENDERTILE + 1) {
+                    st->mat.tex1_fmt = (uint8_t)C0(21, 3);
+                    st->mat.tex1_siz = (uint8_t)C0(19, 2);
+                    st->mat.tex1_cmt = (uint8_t)C1(18, 2);
+                    st->mat.tex1_cms = (uint8_t)C1(8, 2);
+                    st->has_tile1 = true;
                 }
                 break;
             }
@@ -227,11 +244,31 @@ static void run_dl(BakerState *st, const Gfx *cmd) {
                     st->tile_lrt = (uint16_t)C1(0, 12);
                     st->mat.tex_width  = ((st->tile_lrs - st->tile_uls) >> G_TEXTURE_IMAGE_FRAC) + 1;
                     st->mat.tex_height = ((st->tile_lrt - st->tile_ult) >> G_TEXTURE_IMAGE_FRAC) + 1;
+                } else if (tile == G_TX_RENDERTILE + 1) {
+                    uint16_t uls = (uint16_t)C0(12, 12);
+                    uint16_t ult = (uint16_t)C0(0, 12);
+                    uint16_t lrs = (uint16_t)C1(12, 12);
+                    uint16_t lrt = (uint16_t)C1(0, 12);
+                    st->mat.tex1_width  = ((lrs - uls) >> G_TEXTURE_IMAGE_FRAC) + 1;
+                    st->mat.tex1_height = ((lrt - ult) >> G_TEXTURE_IMAGE_FRAC) + 1;
+                    st->has_tile1 = true;
+                }
+                break;
+            }
+            case G_LOADBLOCK:
+            case G_LOADTILE: {
+                uint8_t tile = (uint8_t)C1(24, 3);
+                uint16_t tmem = st->tile_tmem[tile];
+                if (st->has_tile1 && st->tile_tmem[1] != st->tile_tmem[0] && tmem == st->tile_tmem[1]) {
+                    st->mat.tex1_addr = st->pending_timg;
+                } else if (st->has_tile1) {
+                    st->mat.tex_addr = st->pending_timg;
+                    st->mat.tex_id_hash = st->pending_timg ? hash_ptr(st->pending_timg) : 0;
                 }
                 break;
             }
             case G_LOADTLUT:
-                st->mat.pal_addr = st->mat.tex_addr;
+                st->mat.pal_addr = st->pending_timg ? st->pending_timg : st->mat.tex_addr;
                 break;
             case G_SETENVCOLOR:
                 st->mat.env_color[0] = (uint8_t)C1(24, 8);

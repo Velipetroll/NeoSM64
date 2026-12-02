@@ -102,6 +102,15 @@ typedef struct {
     uint8_t ambient_col[3];
     float tex_ofs_s;
     float tex_ofs_t;
+
+    /* Optional second texture (Tile 1 / TEXEL1, e.g. G_CC_TRILERP Peach-Bowser painting) */
+    const void *tex1_addr;
+    uint8_t tex1_fmt;
+    uint8_t tex1_siz;
+    uint16_t tex1_width;
+    uint16_t tex1_height;
+    uint8_t tex1_cms;
+    uint8_t tex1_cmt;
 } StaticMaterial;
 
 typedef struct {
