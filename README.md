@@ -22,7 +22,7 @@ Measured in Castle Inside (Mirror Room):
 | OpenGL 3.3 Core (optimized, MSAA Off) | 2,020 FPS | 2,058 FPS | 117.0 µs |
 | **Direct3D 11 Native (default)** | **3,532 FPS** | **3,774 FPS** *(p10: 5,051 FPS)* | **26.4 µs** |
 
-> **Test GPU:** NVIDIA GeForce GTX 1650 (Turing TU117, 896 CUDA cores, 4 GB VRAM, 128-bit memory bus).
+> **Test GPU:** NVIDIA GeForce GTX 1650 (Turing TU117, 896 CUDA cores, 4 GB GDDR5 VRAM, 128-bit memory bus).
 
 ## Building (Windows / MSYS2 MinGW64)
 Place your legal `baserom.us.z64` in the repository root and run:
